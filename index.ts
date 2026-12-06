@@ -23,6 +23,7 @@ const FAVICON_URL = 'https://www.gurkerl.at/favicon.ico'
 const ALLOWED_REDIRECT_HOSTS = new Set([
   'oauth-redirect.googleusercontent.com',
   'oauth-redirect-sandbox.googleusercontent.com',
+  'oauth-redirect-test.googleusercontent.com',
 ])
 
 function isAllowedRedirectUri(uri: string): boolean {
