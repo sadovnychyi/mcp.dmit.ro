@@ -3,7 +3,10 @@
   "name": "mcp-dmit-ro",
   "main": "index.ts",
   "compatibility_date": "2026-12-01",
-  "compatibility_flags": ["global_fetch_strictly_public"],
+  "compatibility_flags": [
+    "global_fetch_strictly_public",
+    "fetch_redirect_error"
+  ],
   "workers_dev": false,
   "routes": [
     {
