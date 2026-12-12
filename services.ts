@@ -10,16 +10,19 @@ export interface ServiceEnv {
 }
 
 interface Service {
+  kv: 'OAUTH_KV' | 'GITHUB_OAUTH_KV' | 'NOMADS_OAUTH_KV' | 'SHOP_OAUTH_KV'
   name: string
   fetch(request: Request, env: ServiceEnv): Promise<Response> | Response
 }
 
 export const services = {
   gurkerl: {
+    kv: 'OAUTH_KV',
     name: 'Gurkerl',
     fetch: (request, env) => proxyGurkerl(request, env.OAUTH_KV),
   },
   github: {
+    kv: 'GITHUB_OAUTH_KV',
     name: 'GitHub',
     fetch: (request, env) =>
       env.GITHUB_MCP_TOKEN
@@ -30,6 +33,7 @@ export const services = {
         : new Response('GitHub is not configured', {status: 503}),
   },
   nomads: {
+    kv: 'NOMADS_OAUTH_KV',
     name: 'Nomads.com',
     fetch: (request, env) =>
       env.NOMADS_USERNAME && env.NOMADS_KEY
@@ -38,5 +42,5 @@ export const services = {
           })
         : new Response('Nomads.com is not configured', {status: 503}),
   },
-  shop: {name: 'Shop', fetch: proxyShop},
+  shop: {kv: 'SHOP_OAUTH_KV', name: 'Shop', fetch: proxyShop},
 } satisfies Record<string, Service>

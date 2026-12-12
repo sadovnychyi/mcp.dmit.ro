@@ -18,12 +18,12 @@ npm install
 ```
 
 Set each required Worker secret with `npx wrangler secret put NAME`. Then
-connect `https://mcp.dmit.ro/<service>` in Gemini and sign in through Cloudflare
-Access.
+connect the URL in Gemini and sign in through Cloudflare Access.
 
-- `gurkerl` — first deployment opens browser login
-- `shop` — guest product and store search
-- `nomads` — `NOMADS_USERNAME` and [`NOMADS_KEY`](https://nomads.com/settings)
-- `github` —
+- `https://gurkerl.mcp.dmit.ro` — first deployment opens browser login
+- `https://shop.mcp.dmit.ro` — guest product and store search
+- `https://nomads.mcp.dmit.ro` — `NOMADS_USERNAME` and
+  [`NOMADS_KEY`](https://nomads.com/settings)
+- `https://github.mcp.dmit.ro` —
   [create a read-only token](https://github.com/settings/personal-access-tokens/new?name=Gemini+MCP&contents=read&issues=read&pull_requests=read)
   for selected repositories and save it as `GITHUB_MCP_TOKEN`

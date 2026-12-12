@@ -1,8 +1,11 @@
 import {afterEach, expect, test, vi} from 'vitest'
 import {verifyAccessJwt} from '#access'
 import {proxyGurkerl} from '#gurkerl'
+import worker from '#index'
 import {services} from '#services'
 import {proxyShop} from '#shop'
+
+vi.mock('cloudflare:workers', () => ({WorkerEntrypoint: class {}}))
 
 const KV_KEY = 'upstream:gurkerl'
 
@@ -103,7 +106,7 @@ test('proxyGurkerl attaches bearer token and forwards MCP session headers', asyn
     })
   })
 
-  const req = new Request('https://mcp.dmit.ro/gurkerl', {
+  const req = new Request('https://gurkerl.mcp.dmit.ro/', {
     method: 'POST',
     headers: {
       authorization: 'Bearer gemini-token',
@@ -135,7 +138,7 @@ test('proxyGurkerl sends undefined body on bodyless DELETE', async () => {
     return new Response(null, {status: 204})
   })
 
-  const req = new Request('https://mcp.dmit.ro/gurkerl', {
+  const req = new Request('https://gurkerl.mcp.dmit.ro/', {
     method: 'DELETE',
     headers: {'mcp-session-id': 'sess-1'},
   })
@@ -171,7 +174,7 @@ test('proxyGurkerl refreshes expired token and persists rotated refresh token', 
     return Response.json({ok: true})
   })
 
-  const req = new Request('https://mcp.dmit.ro/gurkerl', {
+  const req = new Request('https://gurkerl.mcp.dmit.ro/', {
     method: 'POST',
     headers: {'content-type': 'application/json'},
     body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'ping'}),
@@ -215,7 +218,7 @@ test('proxyGurkerl retries 401 once and returns 502 if retry still 401s', async 
     return new Response('Still unauthorized', {status: 401})
   })
 
-  const req = new Request('https://mcp.dmit.ro/gurkerl', {
+  const req = new Request('https://gurkerl.mcp.dmit.ro/', {
     method: 'POST',
     headers: {'content-type': 'application/json'},
     body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'ping'}),
@@ -252,7 +255,7 @@ test('Gurkerl advertises its icon in the SSE handshake', async () => {
       ),
   )
   const res = await proxyGurkerl(
-    new Request('https://mcp.dmit.ro/gurkerl', {
+    new Request('https://gurkerl.mcp.dmit.ro/', {
       method: 'POST',
       body: JSON.stringify({method: 'initialize'}),
     }),
@@ -263,7 +266,7 @@ test('Gurkerl advertises its icon in the SSE handshake', async () => {
   expect(event).toBe('event: message')
   expect(JSON.parse(data.slice(6)).result.serverInfo).toMatchObject({
     name: 'rohlik_mcp',
-    icons: [{src: 'https://mcp.dmit.ro/gurkerl.png'}],
+    icons: [{src: 'https://gurkerl.mcp.dmit.ro/gurkerl.png'}],
   })
 })
 
@@ -271,7 +274,7 @@ test('GitHub enforces read-only mode even if the client overrides it', async () 
   const send = vi.fn(async (_url: string, _init: RequestInit) => new Response())
   vi.stubGlobal('fetch', send)
   await services.github.fetch(
-    new Request('https://mcp.dmit.ro/github', {
+    new Request('https://github.mcp.dmit.ro/', {
       headers: {'X-MCP-Readonly': 'false'},
     }),
     {OAUTH_KV: makeKv(), GITHUB_MCP_TOKEN: 'test-token'},
@@ -291,7 +294,7 @@ test('Nomads sends the member credentials and strips client headers', async () =
   )
   vi.stubGlobal('fetch', send)
   const res = await services.nomads.fetch(
-    new Request('https://mcp.dmit.ro/nomads', {
+    new Request('https://nomads.mcp.dmit.ro/', {
       headers: {authorization: 'Bearer client', cookie: 'secret'},
     }),
     {OAUTH_KV: makeKv(), NOMADS_USERNAME: 'tester', NOMADS_KEY: 'key'},
@@ -316,7 +319,7 @@ test('Shop adapts discovery and rejects checkout even when called directly', asy
   vi.stubGlobal('fetch', send)
   const call = (method: string, name?: string) =>
     proxyShop(
-      new Request('https://mcp.dmit.ro/shop', {
+      new Request('https://shop.mcp.dmit.ro/', {
         method: 'POST',
         body: JSON.stringify({id: 1, method, params: {name}}),
       }),
@@ -334,4 +337,62 @@ test('Shop adapts discovery and rejects checkout even when called directly', asy
     await (await call('tools/call', 'complete_checkout')).json(),
   ).toMatchObject({error: {code: -32601}})
   expect(send).toHaveBeenCalledTimes(1)
+})
+
+test('Gemini can discover a distinct OAuth issuer for each service', async () => {
+  const env = {
+    OAUTH_KV: makeKv(),
+    GITHUB_OAUTH_KV: makeKv(),
+    NOMADS_OAUTH_KV: makeKv(),
+    SHOP_OAUTH_KV: makeKv(),
+    CF_ACCESS_TEAM: 'team',
+    CF_ACCESS_AUD: 'aud',
+  }
+  const get = (url: string) =>
+    worker.fetch(new Request(url), env, {} as ExecutionContext)
+  for (const {kv} of Object.values(services)) vi.spyOn(env[kv], 'put')
+  const issuers = new Set<string>()
+  for (const path of Object.keys(services)) {
+    const resource = `https://${path}.mcp.dmit.ro/`
+    const challenge = await get(resource)
+    expect(challenge.status).toBe(401)
+    const metadata = challenge.headers
+      .get('www-authenticate')
+      ?.match(/resource_metadata="([^"]+)"/)?.[1]
+    if (!metadata) throw new Error('Missing resource metadata')
+    const {
+      authorization_servers: [issuer],
+    } = await (await get(metadata)).json<{authorization_servers: string[]}>()
+    expect(issuer).toBe(new URL(resource).origin)
+    issuers.add(issuer)
+    const doc = await (
+      await get(`${issuer}/.well-known/oauth-authorization-server`)
+    ).json<{
+      issuer: string
+      authorization_endpoint: string
+      registration_endpoint: string
+    }>()
+    expect(doc.issuer).toBe(issuer)
+    expect((await get(doc.authorization_endpoint)).status).toBe(401)
+    const registration = await worker.fetch(
+      new Request(doc.registration_endpoint, {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({
+          redirect_uris: [
+            'https://oauth-redirect.googleusercontent.com/r/test',
+          ],
+          token_endpoint_auth_method: 'none',
+        }),
+      }),
+      env,
+      {} as ExecutionContext,
+    )
+    expect(registration.status).toBe(201)
+    for (const [other, service] of Object.entries(services)) {
+      expect(env[service.kv].put).toHaveBeenCalledTimes(other === path ? 1 : 0)
+    }
+    vi.clearAllMocks()
+  }
+  expect(issuers.size).toBe(Object.keys(services).length)
 })

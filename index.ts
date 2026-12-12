@@ -9,6 +9,9 @@ import {verifyAccessJwt} from '#access'
 import {type ServiceEnv, services} from '#services'
 
 interface Env extends ServiceEnv {
+  GITHUB_OAUTH_KV: KVNamespace
+  NOMADS_OAUTH_KV: KVNamespace
+  SHOP_OAUTH_KV: KVNamespace
   CF_ACCESS_TEAM: string
   CF_ACCESS_AUD: string
 }
@@ -34,7 +37,11 @@ function isAllowedRedirectUri(uri: string): boolean {
   }
 }
 
-async function handleAuthorize(request: Request, env: Env): Promise<Response> {
+async function handleAuthorize(
+  request: Request,
+  env: Env,
+  authorization: OAuthAuthorizationServer<Env>,
+): Promise<Response> {
   if (!env.CF_ACCESS_TEAM || !env.CF_ACCESS_AUD) {
     throw new Error('CF_ACCESS_TEAM and CF_ACCESS_AUD must be set')
   }
@@ -76,37 +83,47 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
   }
 }
 
-const authorization = new OAuthAuthorizationServer<Env>({
-  issuer: ORIGIN,
-  resources: Object.keys(services).map(path => `${ORIGIN}/${path}`),
-  legacyGrantResource: `${ORIGIN}/gurkerl`,
-  authorizeEndpoint: '/authorize',
-  tokenEndpoint: '/oauth/token',
-  clientRegistrationEndpoint: '/register',
-  scopesSupported: SCOPES,
-  clientIdMetadataDocumentEnabled: true,
-  refreshTokenIdleTTL: 30 * 24 * 3600,
-  clientRegistrationCallback: ({clientMetadata}) => {
-    const uris = clientMetadata.redirect_uris
-    if (
-      !Array.isArray(uris) ||
-      uris.length === 0 ||
-      !uris.every(u => typeof u === 'string' && isAllowedRedirectUri(u))
-    ) {
-      return {
-        code: 'invalid_redirect_uri',
-        description: 'Redirect URI host is not allowed.',
-      }
-    }
-  },
-})
+const discovery = '/.well-known/oauth-authorization-server'
+const routes = new Map<
+  string,
+  (request: Request, env: Env, ctx: ExecutionContext) => Promise<Response>
+>()
 
-const routes = new Map<string, OAuthResourceServer<Env>>()
-for (const [path, service] of Object.entries(services)) {
+for (const [name, service] of Object.entries(services)) {
+  const issuer = `https://${name}.mcp.dmit.ro`
+  const resource = `${issuer}/`
+  // Cloudflare Access protects /authorize and its descendants on this host.
+  const authorizeEndpoint = `${ORIGIN}/authorize/${name}`
+  const tokenEndpoint = `${issuer}/oauth/token`
+  const clientRegistrationEndpoint = `${issuer}/register`
+  const authorization = new OAuthAuthorizationServer<Env>({
+    issuer,
+    resources: [resource],
+    authorizeEndpoint,
+    tokenEndpoint,
+    clientRegistrationEndpoint,
+    scopesSupported: SCOPES,
+    clientIdMetadataDocumentEnabled: true,
+    refreshTokenIdleTTL: 30 * 24 * 3600,
+    clientRegistrationCallback: ({clientMetadata}) => {
+      const uris = clientMetadata.redirect_uris
+      if (
+        !Array.isArray(uris) ||
+        uris.length === 0 ||
+        !uris.every(u => typeof u === 'string' && isAllowedRedirectUri(u))
+      ) {
+        return {
+          code: 'invalid_redirect_uri',
+          description: 'Redirect URI host is not allowed.',
+        }
+      }
+    },
+  })
+
   const server = new OAuthResourceServer<Env>({
     resourceMetadata: {
-      resource: `${ORIGIN}/${path}`,
-      authorization_servers: [ORIGIN],
+      resource,
+      authorization_servers: [issuer],
       resource_name: `${service.name} MCP`,
     },
     requiredScopes: REQUIRED_SCOPES,
@@ -120,21 +137,36 @@ for (const [path, service] of Object.entries(services)) {
       },
     },
   })
-  routes.set(`/${path}`, server)
-  routes.set(`/.well-known/oauth-protected-resource/${path}`, server)
+
+  const scoped = (env: Env): Env => ({...env, OAUTH_KV: env[service.kv]})
+  const mcp = (req: Request, env: Env, ctx: ExecutionContext) =>
+    server.fetch(req, scoped(env), ctx)
+  const oauth = (req: Request, env: Env, ctx: ExecutionContext) =>
+    authorization.fetch(req, scoped(env), ctx)
+  routes.set(resource, mcp)
+  routes.set(`${issuer}/.well-known/oauth-protected-resource`, mcp)
+  routes.set(authorizeEndpoint, (req, env) =>
+    handleAuthorize(req, scoped(env), authorization),
+  )
+  routes.set(tokenEndpoint, oauth)
+  routes.set(clientRegistrationEndpoint, oauth)
+  routes.set(issuer + discovery, oauth)
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    const {pathname} = new URL(request.url)
-    const server = routes.get(pathname)
-    if (server) return server.fetch(request, env, ctx)
-    if (pathname === '/') {
+    const {origin, pathname} = new URL(request.url)
+    const route = routes.get(origin + pathname)
+    if (route) return route(request, env, ctx)
+    if (origin === ORIGIN && pathname === '/') {
       return new Response('<!doctype html><title>mcp.dmit.ro</title>', {
         headers: {'Content-Type': 'text/html; charset=utf-8'},
       })
     }
-    if (pathname === '/gurkerl.png') {
+    if (
+      origin === 'https://gurkerl.mcp.dmit.ro' &&
+      pathname === '/gurkerl.png'
+    ) {
       const res = await fetch(
         'https://www.gurkerl.at/favicon/at/apple-touch-icon.png',
       )
@@ -144,7 +176,6 @@ export default {
       if (res.ok) headers.set('Cache-Control', 'public, max-age=86400')
       return new Response(res.body, {status: res.status, headers})
     }
-    if (pathname === '/authorize') return handleAuthorize(request, env)
-    return authorization.fetch(request, env, ctx)
+    return new Response(null, {status: 404})
   },
 }

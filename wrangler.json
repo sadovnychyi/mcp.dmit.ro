@@ -12,11 +12,18 @@
     {
       "pattern": "mcp.dmit.ro",
       "custom_domain": true
-    }
+    },
+    {"pattern": "gurkerl.mcp.dmit.ro", "custom_domain": true},
+    {"pattern": "github.mcp.dmit.ro", "custom_domain": true},
+    {"pattern": "nomads.mcp.dmit.ro", "custom_domain": true},
+    {"pattern": "shop.mcp.dmit.ro", "custom_domain": true}
   ],
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV"
-    }
+    },
+    {"binding": "GITHUB_OAUTH_KV"},
+    {"binding": "NOMADS_OAUTH_KV"},
+    {"binding": "SHOP_OAUTH_KV"}
   ]
 }
