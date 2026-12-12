@@ -1,8 +1,29 @@
 # mcp.dmit.ro
 
-Personal MCP proxy for connecting remote MCP servers (like Gurkerl, whose OAuth rejects Google's redirect URI) to Gemini.
+Personal proxy for MCP servers that reject Gemini's OAuth callback, require
+API keys or use an incompatible protocol version.
+
+## Direct connections
+
+These work in Gemini without the proxy.
+
+- Cloudflare Observability — `https://observability.mcp.cloudflare.com/mcp`
+- Interactive Brokers — `https://api.ibkr.com/v1/api/mcp-public`
+
+## Proxied connections
 
 ```sh
 npm install
 ./scripts/deploy.ts
 ```
+
+Set each required Worker secret with `npx wrangler secret put NAME`. Then
+connect `https://mcp.dmit.ro/<service>` in Gemini and sign in through Cloudflare
+Access.
+
+- `gurkerl` — first deployment opens browser login
+- `shop` — guest product and store search
+- `nomads` — `NOMADS_USERNAME` and [`NOMADS_KEY`](https://nomads.com/settings)
+- `github` —
+  [create a read-only token](https://github.com/settings/personal-access-tokens/new?name=Gemini+MCP&contents=read&issues=read&pull_requests=read)
+  for selected repositories and save it as `GITHUB_MCP_TOKEN`

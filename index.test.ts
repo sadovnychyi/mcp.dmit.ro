@@ -1,6 +1,8 @@
 import {afterEach, expect, test, vi} from 'vitest'
 import {verifyAccessJwt} from '#access'
 import {proxyGurkerl} from '#gurkerl'
+import {services} from '#services'
+import {proxyShop} from '#shop'
 
 const KV_KEY = 'upstream:gurkerl'
 
@@ -222,4 +224,114 @@ test('proxyGurkerl retries 401 once and returns 502 if retry still 401s', async 
   const res = await proxyGurkerl(req, kv)
   expect(res.status).toBe(502)
   expect(mcpAttempts).toBe(2)
+})
+
+test('Gurkerl advertises its icon in the SSE handshake', async () => {
+  const kv = makeKv({
+    [KV_KEY]: JSON.stringify({
+      access_token: 'live',
+      expires_at: Date.now() + 3600_000,
+    }),
+  })
+  const message = {
+    jsonrpc: '2.0',
+    id: 1,
+    result: {serverInfo: {name: 'rohlik_mcp', version: '4.1.4'}},
+  }
+  vi.stubGlobal(
+    'fetch',
+    async () =>
+      new Response(
+        `event: message\r\ndata: ${JSON.stringify(message)}\r\n\r\n`,
+        {
+          headers: {
+            'content-type': 'text/event-stream',
+            'mcp-session-id': 'abc',
+          },
+        },
+      ),
+  )
+  const res = await proxyGurkerl(
+    new Request('https://mcp.dmit.ro/gurkerl', {
+      method: 'POST',
+      body: JSON.stringify({method: 'initialize'}),
+    }),
+    kv,
+  )
+  expect(res.headers.get('mcp-session-id')).toBe('abc')
+  const [event, data] = (await res.text()).split('\r\n')
+  expect(event).toBe('event: message')
+  expect(JSON.parse(data.slice(6)).result.serverInfo).toMatchObject({
+    name: 'rohlik_mcp',
+    icons: [{src: 'https://mcp.dmit.ro/gurkerl.png'}],
+  })
+})
+
+test('GitHub enforces read-only mode even if the client overrides it', async () => {
+  const send = vi.fn(async (_url: string, _init: RequestInit) => new Response())
+  vi.stubGlobal('fetch', send)
+  await services.github.fetch(
+    new Request('https://mcp.dmit.ro/github', {
+      headers: {'X-MCP-Readonly': 'false'},
+    }),
+    {OAUTH_KV: makeKv(), GITHUB_MCP_TOKEN: 'test-token'},
+  )
+  const headers = new Headers(send.mock.calls[0][1].headers)
+  expect(headers.get('X-MCP-Readonly')).toBe('true')
+  expect(headers.get('authorization')).toBe('Bearer test-token')
+})
+
+test('Nomads sends the member credentials and strips client headers', async () => {
+  const send = vi.fn(
+    async (_url: string, _init: RequestInit) =>
+      new Response(null, {
+        status: 401,
+        headers: {'www-authenticate': 'Bearer'},
+      }),
+  )
+  vi.stubGlobal('fetch', send)
+  const res = await services.nomads.fetch(
+    new Request('https://mcp.dmit.ro/nomads', {
+      headers: {authorization: 'Bearer client', cookie: 'secret'},
+    }),
+    {OAUTH_KV: makeKv(), NOMADS_USERNAME: 'tester', NOMADS_KEY: 'key'},
+  )
+  const [url, init] = send.mock.calls[0]
+  expect(url).toBe('https://nomads.com/mcp')
+  expect(new Headers(init.headers).get('authorization')).toBe(
+    'Bearer tester:key',
+  )
+  expect(new Headers(init.headers).has('cookie')).toBe(false)
+  expect(init.redirect).toBe('error')
+  expect(res.status).toBe(502)
+  expect(res.headers.has('www-authenticate')).toBe(false)
+})
+
+test('Shop adapts discovery and rejects checkout even when called directly', async () => {
+  const send = vi.fn(async (_url: string, _init: RequestInit) =>
+    Response.json({
+      result: {tools: [{name: 'search_catalog'}, {name: 'complete_checkout'}]},
+    }),
+  )
+  vi.stubGlobal('fetch', send)
+  const call = (method: string, name?: string) =>
+    proxyShop(
+      new Request('https://mcp.dmit.ro/shop', {
+        method: 'POST',
+        body: JSON.stringify({id: 1, method, params: {name}}),
+      }),
+    )
+  expect(await (await call('initialize')).json()).toMatchObject({
+    result: {protocolVersion: '2025-11-25'},
+  })
+  expect(await (await call('tools/list')).json()).toMatchObject({
+    result: {tools: [{name: 'search_catalog'}]},
+  })
+  expect(
+    new Headers(send.mock.calls[0][1].headers).get('MCP-Protocol-Version'),
+  ).toBe('2026-07-28')
+  expect(
+    await (await call('tools/call', 'complete_checkout')).json(),
+  ).toMatchObject({error: {code: -32601}})
+  expect(send).toHaveBeenCalledTimes(1)
 })

@@ -1,3 +1,5 @@
+import {forward} from '#proxy'
+
 interface GurkerlTokenRecord {
   client_id: string
   access_token: string
@@ -10,20 +12,6 @@ const GURKERL_MCP_URL = 'https://mcp.gurkerl.at/mcp'
 const GURKERL_TOKEN_URL = 'https://identity.gurkerl.at/oauth2/token'
 const REFRESH_BUFFER_MS = 5 * 60_000
 const USER_AGENT = 'mcp-dmit-ro/1.0'
-
-const FORWARD_REQUEST_HEADERS = [
-  'accept',
-  'content-type',
-  'mcp-session-id',
-  'mcp-protocol-version',
-  'last-event-id',
-]
-
-const FORWARD_RESPONSE_HEADERS = [
-  'content-type',
-  'mcp-session-id',
-  'cache-control',
-]
 
 async function readToken(kv: KVNamespace): Promise<GurkerlTokenRecord> {
   const raw = await kv.get(GURKERL_KV_KEY)
@@ -61,7 +49,7 @@ async function refreshToken(
     refresh_token: body.refresh_token ?? record.refresh_token,
     expires_at: Date.now() + (body.expires_in ?? 3600) * 1000,
   }
-  // ponytail: single KV key without distributed lock; add Durable Object if concurrent refreshes collide.
+  // Concurrent refreshes can race because KV has no distributed lock.
   await kv.put(GURKERL_KV_KEY, JSON.stringify(updated))
   return updated
 }
@@ -74,25 +62,6 @@ async function getValidToken(kv: KVNamespace): Promise<GurkerlTokenRecord> {
   return record
 }
 
-function forwardOnce(
-  request: Request,
-  body: ArrayBuffer | undefined,
-  accessToken: string,
-): Promise<Response> {
-  const headers = new Headers()
-  for (const name of FORWARD_REQUEST_HEADERS) {
-    const value = request.headers.get(name)
-    if (value) headers.set(name, value)
-  }
-  if (!headers.has('accept')) {
-    headers.set('accept', 'application/json, text/event-stream')
-  }
-  headers.set('authorization', `Bearer ${accessToken}`)
-  headers.set('user-agent', USER_AGENT)
-
-  return fetch(GURKERL_MCP_URL, {method: request.method, headers, body})
-}
-
 export async function proxyGurkerl(
   request: Request,
   kv: KVNamespace,
@@ -100,7 +69,11 @@ export async function proxyGurkerl(
   let token = await getValidToken(kv)
   const body = request.body ? await request.arrayBuffer() : undefined
 
-  let upstream = await forwardOnce(request, body, token.access_token)
+  const send = () =>
+    forward(GURKERL_MCP_URL, request, body, {
+      authorization: `Bearer ${token.access_token}`,
+    })
+  let upstream = await send()
   if (upstream.status === 401) {
     await upstream.body?.cancel()
     const latest = await readToken(kv)
@@ -108,20 +81,47 @@ export async function proxyGurkerl(
       latest.access_token !== token.access_token
         ? latest
         : await refreshToken(latest, kv)
-    upstream = await forwardOnce(request, body, token.access_token)
+    upstream = await send()
     if (upstream.status === 401) {
       await upstream.body?.cancel()
       return new Response('Upstream authentication failed', {status: 502})
     }
   }
 
-  const responseHeaders = new Headers()
-  for (const name of FORWARD_RESPONSE_HEADERS) {
-    const value = upstream.headers.get(name)
-    if (value) responseHeaders.set(name, value)
+  if (
+    !body ||
+    !upstream.ok ||
+    !upstream.headers.get('content-type')?.startsWith('text/event-stream')
+  )
+    return upstream
+  try {
+    if (JSON.parse(new TextDecoder().decode(body)).method !== 'initialize')
+      return upstream
+  } catch {
+    return upstream
   }
-  return new Response(upstream.body, {
-    status: upstream.status,
-    headers: responseHeaders,
-  })
+
+  // Gurkerl sends the handshake as a single SSE data line.
+  const text = (await upstream.text()).replace(
+    /^data: *(.+)$/gm,
+    (line, data) => {
+      try {
+        const message = JSON.parse(data)
+        const info = message.result?.serverInfo
+        if (!info || info.icons?.length) return line
+        info.title ??= 'Gurkerl'
+        info.icons = [
+          {
+            src: 'https://mcp.dmit.ro/gurkerl.png',
+            mimeType: 'image/png',
+            sizes: ['180x180'],
+          },
+        ]
+        return `data: ${JSON.stringify(message)}`
+      } catch {
+        return line
+      }
+    },
+  )
+  return new Response(text, upstream)
 }

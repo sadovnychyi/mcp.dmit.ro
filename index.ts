@@ -2,16 +2,13 @@ import {
   AuthorizationError,
   CimdFetchError,
   insufficientScope,
-  type OAuthHelpers,
-  OAuthProvider,
-  type OAuthResourceContext,
+  OAuthAuthorizationServer,
+  OAuthResourceServer,
 } from '@cloudflare/workers-oauth-provider'
 import {verifyAccessJwt} from '#access'
-import {proxyGurkerl} from '#gurkerl'
+import {type ServiceEnv, services} from '#services'
 
-interface Env {
-  OAUTH_KV: KVNamespace
-  OAUTH_PROVIDER: OAuthHelpers
+interface Env extends ServiceEnv {
   CF_ACCESS_TEAM: string
   CF_ACCESS_AUD: string
 }
@@ -19,7 +16,6 @@ interface Env {
 const ORIGIN = 'https://mcp.dmit.ro'
 const SCOPES = ['mcp:tools', 'offline_access']
 const REQUIRED_SCOPES = ['mcp:tools']
-const FAVICON_URL = 'https://www.gurkerl.at/favicon.ico'
 const ALLOWED_REDIRECT_HOSTS = new Set([
   'oauth-redirect.googleusercontent.com',
   'oauth-redirect-sandbox.googleusercontent.com',
@@ -50,13 +46,14 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
   if (!user) return new Response('Unauthorized', {status: 401})
 
   try {
-    const authRequest = await env.OAUTH_PROVIDER.parseAuthRequest(request)
+    const oauth = authorization.getOAuthApi(env)
+    const authRequest = await oauth.parseAuthRequest(request)
     if (!isAllowedRedirectUri(authRequest.redirectUri)) {
       return new Response('Redirect URI host is not allowed', {status: 403})
     }
     const requested = authRequest.scope.filter(s => SCOPES.includes(s))
     const scope = requested.length > 0 ? requested : REQUIRED_SCOPES
-    const {redirectTo} = await env.OAUTH_PROVIDER.completeAuthorization({
+    const {redirectTo} = await oauth.completeAuthorization({
       request: authRequest,
       userId: encodeURIComponent(user.sub),
       metadata: {email: user.email},
@@ -79,50 +76,16 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
   }
 }
 
-export default new OAuthProvider<Env>({
-  apiRoute: '/gurkerl',
-  apiHandler: {
-    fetch(request, env, ctx) {
-      const {auth} = ctx as OAuthResourceContext<unknown>
-      if (!auth.scope.includes('mcp:tools')) {
-        return insufficientScope(auth, REQUIRED_SCOPES)
-      }
-      return proxyGurkerl(request, env.OAUTH_KV)
-    },
-  },
-  defaultHandler: {
-    async fetch(request, env) {
-      const {pathname} = new URL(request.url)
-      if (pathname === '/') {
-        return new Response(
-          '<!doctype html><link rel="icon" href="/favicon.ico"><title>mcp.dmit.ro</title>',
-          {headers: {'Content-Type': 'text/html; charset=utf-8'}},
-        )
-      }
-      if (pathname === '/favicon.ico') {
-        const res = await fetch(FAVICON_URL)
-        const headers = new Headers({
-          'Content-Type': res.headers.get('content-type') ?? 'image/x-icon',
-        })
-        if (res.ok) headers.set('Cache-Control', 'public, max-age=86400')
-        return new Response(res.body, {status: res.status, headers})
-      }
-      if (pathname === '/authorize') return handleAuthorize(request, env)
-      return new Response('Not Found', {status: 404})
-    },
-  },
+const authorization = new OAuthAuthorizationServer<Env>({
+  issuer: ORIGIN,
+  resources: Object.keys(services).map(path => `${ORIGIN}/${path}`),
+  legacyGrantResource: `${ORIGIN}/gurkerl`,
   authorizeEndpoint: '/authorize',
   tokenEndpoint: '/oauth/token',
   clientRegistrationEndpoint: '/register',
   scopesSupported: SCOPES,
-  requiredScopes: REQUIRED_SCOPES,
   clientIdMetadataDocumentEnabled: true,
   refreshTokenIdleTTL: 30 * 24 * 3600,
-  resourceMetadata: {
-    resource: `${ORIGIN}/gurkerl`,
-    authorization_servers: [ORIGIN],
-    resource_name: 'Gurkerl MCP',
-  },
   clientRegistrationCallback: ({clientMetadata}) => {
     const uris = clientMetadata.redirect_uris
     if (
@@ -137,3 +100,51 @@ export default new OAuthProvider<Env>({
     }
   },
 })
+
+const routes = new Map<string, OAuthResourceServer<Env>>()
+for (const [path, service] of Object.entries(services)) {
+  const server = new OAuthResourceServer<Env>({
+    resourceMetadata: {
+      resource: `${ORIGIN}/${path}`,
+      authorization_servers: [ORIGIN],
+      resource_name: `${service.name} MCP`,
+    },
+    requiredScopes: REQUIRED_SCOPES,
+    validateToken: env => (resource, token) =>
+      authorization.validateToken(resource, token, env),
+    handler: {
+      fetch(request, env, {auth}) {
+        if (!auth.scope.includes('mcp:tools'))
+          return insufficientScope(auth, REQUIRED_SCOPES)
+        return service.fetch(request, env)
+      },
+    },
+  })
+  routes.set(`/${path}`, server)
+  routes.set(`/.well-known/oauth-protected-resource/${path}`, server)
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    const {pathname} = new URL(request.url)
+    const server = routes.get(pathname)
+    if (server) return server.fetch(request, env, ctx)
+    if (pathname === '/') {
+      return new Response('<!doctype html><title>mcp.dmit.ro</title>', {
+        headers: {'Content-Type': 'text/html; charset=utf-8'},
+      })
+    }
+    if (pathname === '/gurkerl.png') {
+      const res = await fetch(
+        'https://www.gurkerl.at/favicon/at/apple-touch-icon.png',
+      )
+      const headers = new Headers({
+        'Content-Type': res.headers.get('content-type') ?? 'image/png',
+      })
+      if (res.ok) headers.set('Cache-Control', 'public, max-age=86400')
+      return new Response(res.body, {status: res.status, headers})
+    }
+    if (pathname === '/authorize') return handleAuthorize(request, env)
+    return authorization.fetch(request, env, ctx)
+  },
+}
