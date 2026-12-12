@@ -1,12 +1,19 @@
 {
   "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
   "files": {
-    "includes": ["**", "!node_modules", "!.wrangler", "!package-lock.json"]
+    "includes": [
+      "**/*.json",
+      "**/*.ts",
+      "**/*.js",
+      "!**/package-lock.json",
+      "!**/*.token.json"
+    ]
   },
   "formatter": {
     "enabled": true,
     "indentStyle": "space",
     "indentWidth": 2,
+    "lineWidth": 80,
     "bracketSpacing": false
   },
   "javascript": {
@@ -39,7 +46,15 @@
             ]
           }
         }
+      },
+      "suspicious": {
+        "noImportCycles": "error"
       }
     }
+  },
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
   }
 }
