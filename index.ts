@@ -154,14 +154,13 @@ for (const [name, service] of Object.entries(services)) {
       !accept.includes('application/json') &&
       (accept.includes('text/html') || accept === '*/*')
     ) {
-      const title = `${service.name} MCP`
       return new Response(
         `<!doctype html>
 <meta charset="utf-8">
-<title>${title}</title>
+<title>${service.name} MCP</title>
 <link rel="icon" type="image/png" href="/favicon.ico">
 <link rel="apple-touch-icon" href="/favicon.ico">
-<h1>${title}</h1>`,
+<body></body>`,
         {
           headers: {
             'Content-Type': 'text/html; charset=utf-8',

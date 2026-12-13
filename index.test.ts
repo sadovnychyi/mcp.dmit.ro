@@ -370,7 +370,9 @@ test('Browser visits see a favicon while MCP discovery requires authorization', 
   for (const accept of ['text/html', '*/*']) {
     const page = await send('GET', accept)
     expect(page.status).toBe(200)
-    expect(await page.text()).toContain('href="/favicon.ico"')
+    const html = await page.text()
+    expect(html).toContain('href="/favicon.ico"')
+    expect(html).toContain('<body></body>')
   }
   for (const [method, accept] of [
     ['HEAD', '*/*'],
