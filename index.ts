@@ -10,6 +10,7 @@ import {type ServiceEnv, services} from '#services'
 
 interface Env extends ServiceEnv {
   GITHUB_OAUTH_KV: KVNamespace
+  MATRIX_OAUTH_KV: KVNamespace
   NOMADS_OAUTH_KV: KVNamespace
   SHOP_OAUTH_KV: KVNamespace
   CF_ACCESS_TEAM: string

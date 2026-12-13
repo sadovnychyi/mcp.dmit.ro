@@ -28,3 +28,6 @@ connect the URL in Gemini and sign in through Cloudflare Access.
 - `https://github.mcp.dmit.ro` —
   [create a read-only token](https://github.com/settings/personal-access-tokens/new?name=Gemini+MCP&contents=read&issues=read&pull_requests=read)
   for selected repositories and save it as `GITHUB_MCP_TOKEN`
+- `https://matrix.mcp.dmit.ro` — `MATRIX_ACCESS_TOKEN`,
+  `MATRIX_CF_ACCESS_CLIENT_ID`, and `MATRIX_CF_ACCESS_CLIENT_SECRET`
+  (connects to Tuwunel on `outpost` via `https://matrix.dmit.ro`)

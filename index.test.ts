@@ -2,6 +2,7 @@ import {afterEach, expect, test, vi} from 'vitest'
 import {verifyAccessJwt} from '#access'
 import {proxyGurkerl} from '#gurkerl'
 import worker from '#index'
+import {proxyMatrix} from '#matrix'
 import {clearRelayTokenCache} from '#relay'
 import {services} from '#services'
 import {proxyShop} from '#shop'
@@ -351,6 +352,7 @@ function workerEnv() {
   return {
     OAUTH_KV: makeKv(),
     GITHUB_OAUTH_KV: makeKv(),
+    MATRIX_OAUTH_KV: makeKv(),
     NOMADS_OAUTH_KV: makeKv(),
     SHOP_OAUTH_KV: makeKv(),
     CF_ACCESS_TEAM: 'team',
@@ -510,4 +512,227 @@ test('Nomads routes through the private Cloud Run relay with cached IAM ID token
   )
   expect(hdrs.get('x-target-url')).toBe('https://nomads.com/mcp')
   expect(hdrs.get('authorization')).toBe('Bearer tester:secret-key')
+})
+
+test('proxyMatrix lists chats, reads, searches, and sends messages with CF Access headers', async () => {
+  const send = vi.fn(async (url: string, init?: RequestInit) => {
+    const hdrs = new Headers(init?.headers)
+    expect(hdrs.get('authorization')).toBe('Bearer mtx-tok')
+    expect(hdrs.get('cf-access-client-id')).toBe('cid')
+    expect(hdrs.get('cf-access-client-secret')).toBe('csec')
+
+    if (url.includes('/_matrix/client/v3/account/whoami')) {
+      return Response.json({user_id: '@sadovnychyi:outpost.dmit.ro'})
+    }
+    if (url.includes('/_matrix/client/v3/sync')) {
+      return Response.json({
+        rooms: {
+          join: {
+            '!wa1:outpost.dmit.ro': {
+              state: {
+                events: [
+                  {type: 'm.room.name', content: {name: 'Alice'}},
+                  {
+                    type: 'm.room.member',
+                    state_key: '@whatsapp_123:outpost.dmit.ro',
+                    content: {membership: 'join', displayname: 'Alice (WA)'},
+                  },
+                ],
+              },
+              timeline: {
+                events: [
+                  {
+                    type: 'm.room.message',
+                    origin_server_ts: 1700000000000,
+                    content: {body: 'See you soon'},
+                  },
+                ],
+              },
+            },
+            '!fb1:outpost.dmit.ro': {
+              state: {
+                events: [
+                  {type: 'm.room.name', content: {name: 'Alice'}},
+                  {type: 'm.bridge', content: {protocol: {id: 'facebookgo'}}},
+                ],
+              },
+              timeline: {events: []},
+            },
+          },
+        },
+      })
+    }
+    if (url.includes('/messages?')) {
+      return Response.json({
+        chunk: [
+          {
+            event_id: '$e2',
+            type: 'm.room.message',
+            sender: '@whatsapp_123:outpost.dmit.ro',
+            origin_server_ts: 1700000002000,
+            content: {msgtype: 'm.text', body: 'Second'},
+          },
+          {
+            event_id: '$e1',
+            type: 'm.room.message',
+            sender: '@sadovnychyi:outpost.dmit.ro',
+            origin_server_ts: 1700000001000,
+            content: {msgtype: 'm.text', body: 'First'},
+          },
+        ],
+        end: 'tok-prev',
+      })
+    }
+    if (url.includes('/joined_members')) {
+      return Response.json({
+        joined: {
+          '@whatsapp_123:outpost.dmit.ro': {display_name: 'Alice'},
+          '@sadovnychyi:outpost.dmit.ro': {display_name: 'Dmytro'},
+        },
+      })
+    }
+    if (url.includes('/_matrix/client/v3/search')) {
+      return Response.json({
+        search_categories: {
+          room_events: {
+            count: 1,
+            results: [
+              {
+                result: {
+                  room_id: '!wa1:outpost.dmit.ro',
+                  event_id: '$e1',
+                  type: 'm.room.message',
+                  sender: '@sadovnychyi:outpost.dmit.ro',
+                  origin_server_ts: 1700000001000,
+                  content: {body: 'First'},
+                },
+              },
+            ],
+          },
+        },
+      })
+    }
+    if (url.includes('/send/m.room.message/')) {
+      expect(init?.method).toBe('PUT')
+      expect(JSON.parse(String(init?.body))).toEqual({
+        msgtype: 'm.text',
+        body: 'On my way',
+      })
+      return Response.json({event_id: '$sent1'})
+    }
+    throw new Error(`Unexpected URL: ${url}`)
+  })
+  vi.stubGlobal('fetch', send)
+
+  const config = {
+    url: 'https://matrix.dmit.ro',
+    token: 'mtx-tok',
+    cfAccessClientId: 'cid',
+    cfAccessClientSecret: 'csec',
+  }
+  const rpc = async (method: string, params?: unknown) => {
+    const res = await proxyMatrix(
+      new Request('https://matrix.mcp.dmit.ro/', {
+        method: 'POST',
+        body: JSON.stringify({jsonrpc: '2.0', id: 1, method, params}),
+      }),
+      config,
+    )
+    expect(res.status).toBe(200)
+    return res.json<{
+      result: {
+        tools?: {name: string}[]
+        content?: {text: string}[]
+        isError?: boolean
+      }
+    }>()
+  }
+
+  const list = await rpc('tools/list')
+  expect(list.result.tools?.map(t => t.name)).toEqual([
+    'list_chats',
+    'read_messages',
+    'search_messages',
+    'send_message',
+  ])
+
+  const allChats = JSON.parse(
+    (await rpc('tools/call', {name: 'list_chats', arguments: {}})).result
+      .content?.[0].text ?? '{}',
+  )
+  expect(allChats.total).toBe(2)
+  expect(allChats.chats.map((c: {room_id: string}) => c.room_id)).toEqual([
+    '!wa1:outpost.dmit.ro',
+    '!fb1:outpost.dmit.ro',
+  ])
+  expect(allChats.chats[0].platform).toBe('whatsapp')
+
+  const badPlatform = await rpc('tools/call', {
+    name: 'list_chats',
+    arguments: {platform: 'facebook'},
+  })
+  expect(badPlatform.result.isError).toBe(true)
+
+  const chats = JSON.parse(
+    (
+      await rpc('tools/call', {
+        name: 'list_chats',
+        arguments: {query: 'alice', platform: 'messenger'},
+      })
+    ).result.content?.[0].text ?? '{}',
+  )
+  expect(chats).toEqual({
+    total: 1,
+    chats: [
+      {
+        room_id: '!fb1:outpost.dmit.ro',
+        name: 'Alice',
+        platform: 'messenger',
+        last_message_at: null,
+        last_message: null,
+      },
+    ],
+  })
+
+  const msgs = JSON.parse(
+    (
+      await rpc('tools/call', {
+        name: 'read_messages',
+        arguments: {room_id: '!wa1:outpost.dmit.ro'},
+      })
+    ).result.content?.[0].text ?? '{}',
+  )
+  expect(msgs.messages.map((m: {body: string}) => m.body)).toEqual([
+    'First',
+    'Second',
+  ])
+  expect(msgs.messages[1].sender).toBe('Alice')
+  expect(msgs.next_before).toBe('tok-prev')
+
+  const found = JSON.parse(
+    (
+      await rpc('tools/call', {
+        name: 'search_messages',
+        arguments: {query: 'First'},
+      })
+    ).result.content?.[0].text ?? '{}',
+  )
+  expect(found.count).toBe(1)
+  expect(found.results[0].event_id).toBe('$e1')
+
+  const sent = JSON.parse(
+    (
+      await rpc('tools/call', {
+        name: 'send_message',
+        arguments: {room_id: '!wa1:outpost.dmit.ro', body: 'On my way'},
+      })
+    ).result.content?.[0].text ?? '{}',
+  )
+  expect(sent).toEqual({room_id: '!wa1:outpost.dmit.ro', event_id: '$sent1'})
+
+  const unconfigured = await services.matrix.fetch(
+    new Request('https://matrix.mcp.dmit.ro/', {method: 'POST', body: '{}'}),
+    {OAUTH_KV: makeKv()},
+  )
+  expect(unconfigured.status).toBe(503)
 })

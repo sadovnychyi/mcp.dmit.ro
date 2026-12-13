@@ -9,6 +9,7 @@
   ],
   "workers_dev": false,
   "vars": {
+    "MATRIX_URL": "https://matrix.dmit.ro",
     "RELAY_URL": "https://relay-113488716708.us-central1.run.app"
   },
   "routes": [
@@ -18,6 +19,7 @@
     },
     {"pattern": "gurkerl.mcp.dmit.ro", "custom_domain": true},
     {"pattern": "github.mcp.dmit.ro", "custom_domain": true},
+    {"pattern": "matrix.mcp.dmit.ro", "custom_domain": true},
     {"pattern": "nomads.mcp.dmit.ro", "custom_domain": true},
     {"pattern": "shop.mcp.dmit.ro", "custom_domain": true}
   ],
@@ -26,6 +28,7 @@
       "binding": "OAUTH_KV"
     },
     {"binding": "GITHUB_OAUTH_KV"},
+    {"binding": "MATRIX_OAUTH_KV"},
     {"binding": "NOMADS_OAUTH_KV"},
     {"binding": "SHOP_OAUTH_KV"}
   ]

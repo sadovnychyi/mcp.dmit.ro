@@ -1,4 +1,5 @@
 import {proxyGurkerl} from '#gurkerl'
+import {proxyMatrix} from '#matrix'
 import {proxyRemote} from '#proxy'
 import {proxyShop} from '#shop'
 
@@ -7,12 +8,21 @@ export interface ServiceEnv {
   NOMADS_USERNAME?: string
   NOMADS_KEY?: string
   GITHUB_MCP_TOKEN?: string
+  MATRIX_URL?: string
+  MATRIX_ACCESS_TOKEN?: string
+  MATRIX_CF_ACCESS_CLIENT_ID?: string
+  MATRIX_CF_ACCESS_CLIENT_SECRET?: string
   RELAY_URL?: string
   RELAY_SERVICE_ACCOUNT?: string
 }
 
 interface Service {
-  kv: 'OAUTH_KV' | 'GITHUB_OAUTH_KV' | 'NOMADS_OAUTH_KV' | 'SHOP_OAUTH_KV'
+  kv:
+    | 'OAUTH_KV'
+    | 'GITHUB_OAUTH_KV'
+    | 'MATRIX_OAUTH_KV'
+    | 'NOMADS_OAUTH_KV'
+    | 'SHOP_OAUTH_KV'
   name: string
   icon: string
   fetch(request: Request, env: ServiceEnv): Promise<Response> | Response
@@ -36,6 +46,20 @@ export const services = {
             'X-MCP-Readonly': 'true',
           })
         : new Response('GitHub is not configured', {status: 503}),
+  },
+  matrix: {
+    kv: 'MATRIX_OAUTH_KV',
+    name: 'Matrix',
+    icon: 'https://avatars.githubusercontent.com/u/8418310?s=128',
+    fetch: (request, env) =>
+      env.MATRIX_URL && env.MATRIX_ACCESS_TOKEN
+        ? proxyMatrix(request, {
+            url: env.MATRIX_URL,
+            token: env.MATRIX_ACCESS_TOKEN,
+            cfAccessClientId: env.MATRIX_CF_ACCESS_CLIENT_ID,
+            cfAccessClientSecret: env.MATRIX_CF_ACCESS_CLIENT_SECRET,
+          })
+        : new Response('Matrix is not configured', {status: 503}),
   },
   nomads: {
     kv: 'NOMADS_OAUTH_KV',
