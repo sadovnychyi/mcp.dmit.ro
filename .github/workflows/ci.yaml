@@ -18,6 +18,16 @@ jobs:
           node-version: '26'
           cache: npm
       - run: npm ci
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: relay/go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          install-only: true
+      - name: Test Go relay
+        working-directory: relay
+        run: go test -race ./...
       - name: Test
         run: npx vitest run
       - uses: astral-sh/setup-uv@v10.4.2

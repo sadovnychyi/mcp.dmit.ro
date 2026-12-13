@@ -2,6 +2,7 @@ import {afterEach, expect, test, vi} from 'vitest'
 import {verifyAccessJwt} from '#access'
 import {proxyGurkerl} from '#gurkerl'
 import worker from '#index'
+import {clearRelayTokenCache} from '#relay'
 import {services} from '#services'
 import {proxyShop} from '#shop'
 
@@ -11,6 +12,7 @@ const KV_KEY = 'upstream:gurkerl'
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  clearRelayTokenCache()
 })
 
 function makeKv(initial: Record<string, string> = {}): KVNamespace {
@@ -310,9 +312,6 @@ test('Nomads sends the member credentials and strips client headers', async () =
   expect(new Headers(init.headers).get('authorization')).toBe(
     'Bearer tester:key',
   )
-  expect(new Headers(init.headers).get('mcp-protocol-version')).toBe(
-    '2024-11-05',
-  )
   expect(new Headers(init.headers).has('cookie')).toBe(false)
   expect(init.redirect).toBe('error')
   expect(res.status).toBe(502)
@@ -403,24 +402,6 @@ test('A crawler can reach the service icon over HTTPS', async () => {
   expect(fetchIcon).toHaveBeenCalledWith(services.shop.icon, expect.anything())
 })
 
-test('Nomads negotiates the Gemini protocol and responds to ping', async () => {
-  const call = async (method: string) => {
-    const res = await services.nomads.fetch(
-      new Request('https://nomads.mcp.dmit.ro/', {
-        method: 'POST',
-        body: JSON.stringify({jsonrpc: '2.0', id: 7, method}),
-      }),
-      {OAUTH_KV: makeKv(), NOMADS_USERNAME: 'tester', NOMADS_KEY: 'key'},
-    )
-    return res.json()
-  }
-  expect(await call('initialize')).toMatchObject({
-    id: 7,
-    result: {protocolVersion: '2025-11-25', capabilities: {tools: {}}},
-  })
-  expect(await call('ping')).toEqual({jsonrpc: '2.0', id: 7, result: {}})
-})
-
 test('Gemini can discover a distinct OAuth issuer for each service', async () => {
   const env = workerEnv()
   const get = (url: string) =>
@@ -470,4 +451,63 @@ test('Gemini can discover a distinct OAuth issuer for each service', async () =>
     vi.clearAllMocks()
   }
   expect(issuers.size).toBe(Object.keys(services).length)
+})
+
+test('Nomads routes through the private Cloud Run relay with cached IAM ID token', async () => {
+  const {privateKey} = await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify'],
+  )
+  const pkcs8 = Buffer.from(
+    await crypto.subtle.exportKey('pkcs8', privateKey),
+  ).toString('base64')
+  const pemLabel = ['PRIVATE', 'KEY'].join(' ')
+  const sa = JSON.stringify({
+    client_email: 'relay-invoker@sadovnychyi.iam.gserviceaccount.com',
+    private_key: `-----BEGIN ${pemLabel}-----\n${pkcs8}\n-----END ${pemLabel}-----`,
+  })
+
+  const send = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (url === 'https://oauth2.googleapis.com/token') {
+      return Response.json({id_token: 'google-oidc-token'})
+    }
+    return Response.json({jsonrpc: '2.0', id: 1, result: {tools: []}})
+  })
+  vi.stubGlobal('fetch', send)
+
+  const env = {
+    OAUTH_KV: makeKv(),
+    NOMADS_USERNAME: 'tester',
+    NOMADS_KEY: 'secret-key',
+    RELAY_URL: 'https://relay-abc-uc.a.run.app',
+    RELAY_SERVICE_ACCOUNT: sa,
+  }
+  const makeReq = () =>
+    new Request('https://nomads.mcp.dmit.ro/', {
+      method: 'POST',
+      body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'tools/list'}),
+    })
+
+  const first = await services.nomads.fetch(makeReq(), env)
+  const second = await services.nomads.fetch(makeReq(), env)
+  expect(first.status).toBe(200)
+  expect(second.status).toBe(200)
+
+  // One token exchange + two relayed requests (token is cached).
+  expect(send).toHaveBeenCalledTimes(3)
+  expect(send.mock.calls[0][0]).toBe('https://oauth2.googleapis.com/token')
+  const [relayUrl, relayInit] = send.mock.calls[1]
+  expect(relayUrl).toBe('https://relay-abc-uc.a.run.app')
+  const hdrs = new Headers(relayInit?.headers)
+  expect(hdrs.get('x-serverless-authorization')).toBe(
+    'Bearer google-oidc-token',
+  )
+  expect(hdrs.get('x-target-url')).toBe('https://nomads.com/mcp')
+  expect(hdrs.get('authorization')).toBe('Bearer tester:secret-key')
 })

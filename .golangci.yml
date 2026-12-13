@@ -1,0 +1,38 @@
+---
+version: '2'
+linters:
+  default: all
+  disable:
+    - depguard
+    - exhaustruct
+    - exhaustruct_v5
+    - godot
+    - gomodguard
+    - nlreturn
+    - varnamelen
+    - wsl
+    - wsl_v5
+  settings:
+    lll:
+      line-length: 80
+      tab-width: 4
+    revive:
+      enable-all-rules: true
+      rules:
+        - name: add-constant
+          disabled: true
+        - name: package-comments
+          disabled: true
+        - name: line-length-limit
+          arguments: [80]
+    gosec:
+      excludes: []
+    govet:
+      enable-all: true
+      disable: [fieldalignment]
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [funlen, gosec, noctx, revive]
+formatters:
+  enable: [gofmt, gofumpt, goimports]

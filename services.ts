@@ -1,5 +1,4 @@
 import {proxyGurkerl} from '#gurkerl'
-import {proxyNomads} from '#nomads'
 import {proxyRemote} from '#proxy'
 import {proxyShop} from '#shop'
 
@@ -8,6 +7,8 @@ export interface ServiceEnv {
   NOMADS_USERNAME?: string
   NOMADS_KEY?: string
   GITHUB_MCP_TOKEN?: string
+  RELAY_URL?: string
+  RELAY_SERVICE_ACCOUNT?: string
 }
 
 interface Service {
@@ -42,7 +43,14 @@ export const services = {
     icon: 'https://nomads.com/assets/apple-touch-icon-144x144.png',
     fetch: (request, env) =>
       env.NOMADS_USERNAME && env.NOMADS_KEY
-        ? proxyNomads(request, env.NOMADS_USERNAME, env.NOMADS_KEY)
+        ? proxyRemote(
+            request,
+            'https://nomads.com/mcp',
+            {authorization: `Bearer ${env.NOMADS_USERNAME}:${env.NOMADS_KEY}`},
+            env.RELAY_URL && env.RELAY_SERVICE_ACCOUNT
+              ? {url: env.RELAY_URL, serviceAccount: env.RELAY_SERVICE_ACCOUNT}
+              : undefined,
+          )
         : new Response('Nomads.com is not configured', {status: 503}),
   },
   shop: {

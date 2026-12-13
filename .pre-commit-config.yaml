@@ -36,3 +36,9 @@ repos:
         language: system
         types: [ts]
         pass_filenames: false
+      - id: golangci-lint
+        name: Go lint (relay)
+        entry: sh -c 'cd relay && golangci-lint run ./...'
+        language: system
+        files: ^(\.golangci\.yml|relay/.*\.(go|mod))$
+        pass_filenames: false

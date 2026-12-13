@@ -1,3 +1,5 @@
+import {clearRelayTokenCache, getGoogleIdToken, type RelayConfig} from '#relay'
+
 const USER_AGENT = 'mcp-dmit-ro/1.0'
 
 const FORWARD_REQUEST_HEADERS = [
@@ -19,6 +21,7 @@ export async function forward(
   request: Request,
   body: ArrayBuffer | undefined,
   credentials: Record<string, string>,
+  relay?: RelayConfig,
 ): Promise<Response> {
   const headers = new Headers()
   for (const name of FORWARD_REQUEST_HEADERS) {
@@ -32,12 +35,22 @@ export async function forward(
     headers.set(name, value)
   headers.set('user-agent', USER_AGENT)
 
-  const upstream = await fetch(url, {
+  let fetchUrl = url
+  if (relay) {
+    const audience = new URL(relay.url).origin
+    const idToken = await getGoogleIdToken(relay.serviceAccount, audience)
+    headers.set('x-serverless-authorization', `Bearer ${idToken}`)
+    headers.set('x-target-url', url)
+    fetchUrl = relay.url
+  }
+
+  const upstream = await fetch(fetchUrl, {
     method: request.method,
     headers,
     body,
     redirect: 'error',
   })
+  if (relay && upstream.status === 401) clearRelayTokenCache()
 
   const responseHeaders = new Headers()
   for (const name of FORWARD_RESPONSE_HEADERS) {
@@ -54,12 +67,14 @@ export async function proxyRemote(
   request: Request,
   url: string,
   credentials: Record<string, string>,
+  relay?: RelayConfig,
 ) {
   const response = await forward(
     url,
     request,
     request.body ? await request.arrayBuffer() : undefined,
     credentials,
+    relay,
   )
   if (response.status !== 401) return response
   await response.body?.cancel()

@@ -22,8 +22,9 @@ connect the URL in Gemini and sign in through Cloudflare Access.
 
 - `https://gurkerl.mcp.dmit.ro` — first deployment opens browser login
 - `https://shop.mcp.dmit.ro` — guest product and store search
-- `https://nomads.mcp.dmit.ro` — `NOMADS_USERNAME` and
-  [`NOMADS_KEY`](https://nomads.com/settings)
+- `https://nomads.mcp.dmit.ro` — `NOMADS_USERNAME`,
+  [`NOMADS_KEY`](https://nomads.com/settings), and `RELAY_SERVICE_ACCOUNT`
+  (invokes the private Go relay in `relay/` via `./scripts/deploy-relay.ts`)
 - `https://github.mcp.dmit.ro` —
   [create a read-only token](https://github.com/settings/personal-access-tokens/new?name=Gemini+MCP&contents=read&issues=read&pull_requests=read)
   for selected repositories and save it as `GITHUB_MCP_TOKEN`

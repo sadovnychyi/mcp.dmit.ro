@@ -8,6 +8,9 @@
     "fetch_redirect_error"
   ],
   "workers_dev": false,
+  "vars": {
+    "RELAY_URL": "https://relay-113488716708.us-central1.run.app"
+  },
   "routes": [
     {
       "pattern": "mcp.dmit.ro",
