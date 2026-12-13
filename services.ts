@@ -1,4 +1,5 @@
 import {proxyGurkerl} from '#gurkerl'
+import {proxyNomads} from '#nomads'
 import {proxyRemote} from '#proxy'
 import {proxyShop} from '#shop'
 
@@ -41,9 +42,7 @@ export const services = {
     icon: 'https://nomads.com/assets/apple-touch-icon-144x144.png',
     fetch: (request, env) =>
       env.NOMADS_USERNAME && env.NOMADS_KEY
-        ? proxyRemote(request, 'https://nomads.com/mcp', {
-            authorization: `Bearer ${env.NOMADS_USERNAME}:${env.NOMADS_KEY}`,
-          })
+        ? proxyNomads(request, env.NOMADS_USERNAME, env.NOMADS_KEY)
         : new Response('Nomads.com is not configured', {status: 503}),
   },
   shop: {

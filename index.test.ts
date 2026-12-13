@@ -295,7 +295,13 @@ test('Nomads sends the member credentials and strips client headers', async () =
   vi.stubGlobal('fetch', send)
   const res = await services.nomads.fetch(
     new Request('https://nomads.mcp.dmit.ro/', {
-      headers: {authorization: 'Bearer client', cookie: 'secret'},
+      method: 'POST',
+      body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'tools/list'}),
+      headers: {
+        authorization: 'Bearer client',
+        cookie: 'secret',
+        'mcp-protocol-version': '2025-11-25',
+      },
     }),
     {OAUTH_KV: makeKv(), NOMADS_USERNAME: 'tester', NOMADS_KEY: 'key'},
   )
@@ -303,6 +309,9 @@ test('Nomads sends the member credentials and strips client headers', async () =
   expect(url).toBe('https://nomads.com/mcp')
   expect(new Headers(init.headers).get('authorization')).toBe(
     'Bearer tester:key',
+  )
+  expect(new Headers(init.headers).get('mcp-protocol-version')).toBe(
+    '2024-11-05',
   )
   expect(new Headers(init.headers).has('cookie')).toBe(false)
   expect(init.redirect).toBe('error')
@@ -390,6 +399,24 @@ test('A crawler can reach the service icon over HTTPS', async () => {
   expect(response.headers.get('content-type')).toBe('image/png')
   expect(await response.text()).toBe('icon')
   expect(fetchIcon).toHaveBeenCalledWith(services.shop.icon, expect.anything())
+})
+
+test('Nomads negotiates the Gemini protocol and responds to ping', async () => {
+  const call = async (method: string) => {
+    const res = await services.nomads.fetch(
+      new Request('https://nomads.mcp.dmit.ro/', {
+        method: 'POST',
+        body: JSON.stringify({jsonrpc: '2.0', id: 7, method}),
+      }),
+      {OAUTH_KV: makeKv(), NOMADS_USERNAME: 'tester', NOMADS_KEY: 'key'},
+    )
+    return res.json()
+  }
+  expect(await call('initialize')).toMatchObject({
+    id: 7,
+    result: {protocolVersion: '2025-11-25', capabilities: {tools: {}}},
+  })
+  expect(await call('ping')).toEqual({jsonrpc: '2.0', id: 7, result: {}})
 })
 
 test('Gemini can discover a distinct OAuth issuer for each service', async () => {
