@@ -143,7 +143,51 @@ for (const [name, service] of Object.entries(services)) {
     server.fetch(req, scoped(env), ctx)
   const oauth = (req: Request, env: Env, ctx: ExecutionContext) =>
     authorization.fetch(req, scoped(env), ctx)
-  routes.set(resource, mcp)
+  routes.set(resource, async (req, env, ctx) => {
+    // Gemini probes with HEAD. Browser and crawler GETs can discover the icon.
+    const accept = req.headers.get('accept')?.toLowerCase() ?? ''
+    if (
+      req.method === 'GET' &&
+      !req.headers.has('authorization') &&
+      !req.headers.has('mcp-protocol-version') &&
+      !accept.includes('text/event-stream') &&
+      !accept.includes('application/json') &&
+      (accept.includes('text/html') || accept === '*/*')
+    ) {
+      const title = `${service.name} MCP`
+      return new Response(
+        `<!doctype html>
+<meta charset="utf-8">
+<title>${title}</title>
+<link rel="icon" type="image/png" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/favicon.ico">
+<h1>${title}</h1>`,
+        {
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            Vary: 'Accept, Authorization, MCP-Protocol-Version',
+          },
+        },
+      )
+    }
+    return mcp(req, env, ctx)
+  })
+  routes.set(`${issuer}/favicon.ico`, async req => {
+    if (req.method !== 'GET' && req.method !== 'HEAD')
+      return new Response(null, {status: 405})
+    const icon = await fetch(service.icon, {
+      method: req.method,
+      redirect: 'error',
+    })
+    if (!icon.ok || !icon.headers.get('content-type')?.startsWith('image/png'))
+      return new Response(null, {status: 502})
+    return new Response(req.method === 'HEAD' ? null : icon.body, {
+      headers: {
+        'Content-Type': 'image/png',
+        'Cache-Control': 'public, max-age=86400',
+      },
+    })
+  })
   routes.set(`${issuer}/.well-known/oauth-protected-resource`, mcp)
   routes.set(authorizeEndpoint, (req, env) =>
     handleAuthorize(req, scoped(env), authorization),
@@ -155,26 +199,22 @@ for (const [name, service] of Object.entries(services)) {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    const {origin, pathname} = new URL(request.url)
+    const url = new URL(request.url)
+    const {origin, pathname} = url
+    if (
+      url.protocol === 'http:' &&
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      (pathname === '/' || pathname === '/favicon.ico') &&
+      routes.has(`https://${url.host}/`)
+    ) {
+      return Response.redirect(`https://${url.host}${pathname}`, 301)
+    }
     const route = routes.get(origin + pathname)
     if (route) return route(request, env, ctx)
     if (origin === ORIGIN && pathname === '/') {
       return new Response('<!doctype html><title>mcp.dmit.ro</title>', {
         headers: {'Content-Type': 'text/html; charset=utf-8'},
       })
-    }
-    if (
-      origin === 'https://gurkerl.mcp.dmit.ro' &&
-      pathname === '/gurkerl.png'
-    ) {
-      const res = await fetch(
-        'https://www.gurkerl.at/favicon/at/apple-touch-icon.png',
-      )
-      const headers = new Headers({
-        'Content-Type': res.headers.get('content-type') ?? 'image/png',
-      })
-      if (res.ok) headers.set('Cache-Control', 'public, max-age=86400')
-      return new Response(res.body, {status: res.status, headers})
     }
     return new Response(null, {status: 404})
   },

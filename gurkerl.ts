@@ -112,7 +112,7 @@ export async function proxyGurkerl(
         info.title ??= 'Gurkerl'
         info.icons = [
           {
-            src: 'https://gurkerl.mcp.dmit.ro/gurkerl.png',
+            src: 'https://gurkerl.mcp.dmit.ro/favicon.ico',
             mimeType: 'image/png',
             sizes: ['180x180'],
           },

@@ -266,7 +266,7 @@ test('Gurkerl advertises its icon in the SSE handshake', async () => {
   expect(event).toBe('event: message')
   expect(JSON.parse(data.slice(6)).result.serverInfo).toMatchObject({
     name: 'rohlik_mcp',
-    icons: [{src: 'https://gurkerl.mcp.dmit.ro/gurkerl.png'}],
+    icons: [{src: 'https://gurkerl.mcp.dmit.ro/favicon.ico'}],
   })
 })
 
@@ -339,8 +339,8 @@ test('Shop adapts discovery and rejects checkout even when called directly', asy
   expect(send).toHaveBeenCalledTimes(1)
 })
 
-test('Gemini can discover a distinct OAuth issuer for each service', async () => {
-  const env = {
+function workerEnv() {
+  return {
     OAUTH_KV: makeKv(),
     GITHUB_OAUTH_KV: makeKv(),
     NOMADS_OAUTH_KV: makeKv(),
@@ -348,6 +348,52 @@ test('Gemini can discover a distinct OAuth issuer for each service', async () =>
     CF_ACCESS_TEAM: 'team',
     CF_ACCESS_AUD: 'aud',
   }
+}
+
+test('Browser visits see a favicon while MCP discovery requires authorization', async () => {
+  const url = 'https://nomads.mcp.dmit.ro/'
+  const send = (method: string, accept: string) =>
+    worker.fetch(
+      new Request(url, {method, headers: {accept}}),
+      workerEnv(),
+      {} as ExecutionContext,
+    )
+  for (const accept of ['text/html', '*/*']) {
+    const page = await send('GET', accept)
+    expect(page.status).toBe(200)
+    expect(await page.text()).toContain('href="/favicon.ico"')
+  }
+  for (const [method, accept] of [
+    ['HEAD', '*/*'],
+    ['POST', 'text/html'],
+    ['GET', 'text/event-stream, */*'],
+    ['GET', 'application/json'],
+  ]) {
+    const response = await send(method, accept)
+    expect(response.status).toBe(401)
+    expect(response.headers.get('www-authenticate')).toContain(
+      'resource_metadata',
+    )
+  }
+})
+
+test('A crawler can reach the service icon over HTTPS', async () => {
+  const send = (url: string) =>
+    worker.fetch(new Request(url), workerEnv(), {} as ExecutionContext)
+  const redirect = await send('http://shop.mcp.dmit.ro/')
+  expect(redirect.headers.get('location')).toBe('https://shop.mcp.dmit.ro/')
+  const fetchIcon = vi.fn(
+    async () => new Response('icon', {headers: {'content-type': 'image/png'}}),
+  )
+  vi.stubGlobal('fetch', fetchIcon)
+  const response = await send('https://shop.mcp.dmit.ro/favicon.ico')
+  expect(response.headers.get('content-type')).toBe('image/png')
+  expect(await response.text()).toBe('icon')
+  expect(fetchIcon).toHaveBeenCalledWith(services.shop.icon, expect.anything())
+})
+
+test('Gemini can discover a distinct OAuth issuer for each service', async () => {
+  const env = workerEnv()
   const get = (url: string) =>
     worker.fetch(new Request(url), env, {} as ExecutionContext)
   for (const {kv} of Object.values(services)) vi.spyOn(env[kv], 'put')
