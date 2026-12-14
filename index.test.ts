@@ -12,8 +12,19 @@ import {proxyMatrix} from '#matrix'
 import {clearRelayTokenCache} from '#relay'
 import {services} from '#services'
 import {proxyShop} from '#shop'
+import {OAuthTokenStore} from '#tokens'
 
-vi.mock('cloudflare:workers', () => ({WorkerEntrypoint: class {}}))
+vi.mock('cloudflare:workers', () => ({
+  WorkerEntrypoint: class {},
+  DurableObject: class {
+    ctx: unknown
+    env: unknown
+    constructor(ctx: unknown, env: unknown) {
+      this.ctx = ctx
+      this.env = env
+    }
+  },
+}))
 
 const KV_KEY = 'upstream:gurkerl'
 
@@ -139,7 +150,7 @@ test('proxyGurkerl attaches bearer token and forwards MCP session headers', asyn
     body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'tools/list'}),
   })
 
-  const res = await proxyGurkerl(req, kv)
+  const res = await proxyGurkerl(req, makeOAuthTokens({}, kv))
   expect(res.status).toBe(200)
   expect(seenAuth).toBe('Bearer tok-live')
   expect(seenSession).toBe('sess-1')
@@ -165,12 +176,12 @@ test('proxyGurkerl sends undefined body on bodyless DELETE', async () => {
     method: 'DELETE',
     headers: {'mcp-session-id': 'sess-1'},
   })
-  const res = await proxyGurkerl(req, kv)
+  const res = await proxyGurkerl(req, makeOAuthTokens({}, kv))
   expect(res.status).toBe(204)
   expect(seenBody).toBeUndefined()
 })
 
-test('proxyGurkerl refreshes expired token and persists rotated refresh token', async () => {
+test('proxyGurkerl refreshes expired token and coalesces concurrent refreshes', async () => {
   const kv = makeKv({
     [KV_KEY]: JSON.stringify({
       client_id: 'cid',
@@ -179,12 +190,21 @@ test('proxyGurkerl refreshes expired token and persists rotated refresh token', 
       expires_at: Date.now() - 1000,
     }),
   })
+  const tokens = makeOAuthTokens({}, kv)
   const calls: string[] = []
+  const usedRefreshTokens = new Set<string>()
 
   vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
     const url = String(input)
     calls.push(url)
     if (url.includes('/oauth2/token')) {
+      const rt =
+        new URLSearchParams(String(init?.body ?? '')).get('refresh_token') ?? ''
+      if (usedRefreshTokens.has(rt)) {
+        return new Response('Refresh token reuse detected', {status: 400})
+      }
+      usedRefreshTokens.add(rt)
+      await new Promise(resolve => setTimeout(resolve, 10))
       return Response.json({
         access_token: 'tok-new',
         refresh_token: 'rt-new',
@@ -197,22 +217,52 @@ test('proxyGurkerl refreshes expired token and persists rotated refresh token', 
     return Response.json({ok: true})
   })
 
-  const req = new Request('https://gurkerl.mcp.dmit.ro/', {
-    method: 'POST',
-    headers: {'content-type': 'application/json'},
-    body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'ping'}),
-  })
+  const makeReq = (id: number) =>
+    new Request('https://gurkerl.mcp.dmit.ro/', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({jsonrpc: '2.0', id, method: 'ping'}),
+    })
 
-  const res = await proxyGurkerl(req, kv)
-  expect(res.status).toBe(200)
-  expect(calls).toEqual([
-    'https://identity.gurkerl.at/oauth2/token',
-    'https://mcp.gurkerl.at/mcp',
+  const responses = await Promise.all([
+    proxyGurkerl(makeReq(1), tokens),
+    proxyGurkerl(makeReq(2), tokens),
+    proxyGurkerl(makeReq(3), tokens),
   ])
+  for (const res of responses) expect(res.status).toBe(200)
+  expect(calls.filter(u => u.includes('/oauth2/token'))).toHaveLength(1)
+  expect(calls.filter(u => u === 'https://mcp.gurkerl.at/mcp')).toHaveLength(3)
 
-  const saved = JSON.parse((await kv.get(KV_KEY)) ?? '{}')
+  const saved = await tokens.getByName('gurkerl').getToken({
+    tokenUrl: 'https://identity.gurkerl.at/oauth2/token',
+    missingMessage: 'missing',
+    errorPrefix: 'err',
+  })
   expect(saved.access_token).toBe('tok-new')
   expect(saved.refresh_token).toBe('rt-new')
+
+  // Re-uploading a fresh token to KV recovers a revoked DO refresh token.
+  await kv.put(
+    KV_KEY,
+    JSON.stringify({
+      client_id: 'cid',
+      access_token: 'tok-reseeded',
+      refresh_token: 'rt-reseeded',
+      expires_at: Date.now() + 3600_000,
+    }),
+  )
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/oauth2/token')) {
+      return new Response('invalid_grant', {status: 400})
+    }
+    const auth = new Headers(init?.headers).get('authorization')
+    if (auth === 'Bearer tok-new') return new Response('expired', {status: 401})
+    expect(auth).toBe('Bearer tok-reseeded')
+    return Response.json({ok: true})
+  })
+  const recovered = await proxyGurkerl(makeReq(4), tokens)
+  expect(recovered.status).toBe(200)
 })
 
 test('proxyGurkerl retries 401 once and returns 502 if retry still 401s', async () => {
@@ -247,7 +297,7 @@ test('proxyGurkerl retries 401 once and returns 502 if retry still 401s', async 
     body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'ping'}),
   })
 
-  const res = await proxyGurkerl(req, kv)
+  const res = await proxyGurkerl(req, makeOAuthTokens({}, kv))
   expect(res.status).toBe(502)
   expect(mcpAttempts).toBe(2)
 })
@@ -282,7 +332,7 @@ test('Gurkerl advertises its icon in the SSE handshake', async () => {
       method: 'POST',
       body: JSON.stringify({method: 'initialize'}),
     }),
-    kv,
+    makeOAuthTokens({}, kv),
   )
   expect(res.headers.get('mcp-session-id')).toBe('abc')
   const [event, data] = (await res.text()).split('\r\n')
@@ -368,9 +418,45 @@ test('Shop adapts discovery and rejects checkout even when called directly', asy
   expect(send).toHaveBeenCalledTimes(1)
 })
 
+function makeOAuthTokens(
+  initial: Record<string, unknown> = {},
+  oauthKv?: KVNamespace,
+): DurableObjectNamespace<OAuthTokenStore> {
+  const objects = new Map<string, OAuthTokenStore>()
+  const storageByName = new Map<string, Map<string, unknown>>()
+  for (const [name, value] of Object.entries(initial)) {
+    storageByName.set(name, new Map([['token', value]]))
+  }
+  const getByName = (name: string) => {
+    let instance = objects.get(name)
+    if (!instance) {
+      let backing = storageByName.get(name)
+      if (!backing) {
+        backing = new Map()
+        storageByName.set(name, backing)
+      }
+      const store = backing
+      const ctx = {
+        storage: {
+          get: async (key: string) => store.get(key),
+          put: async (key: string, value: unknown) => {
+            store.set(key, value)
+          },
+        },
+      } as unknown as DurableObjectState
+      instance = new OAuthTokenStore(ctx, {OAUTH_KV: oauthKv})
+      objects.set(name, instance)
+    }
+    return instance
+  }
+  return {getByName} as unknown as DurableObjectNamespace<OAuthTokenStore>
+}
+
 function workerEnv() {
+  const oauthKv = makeKv()
   return {
-    OAUTH_KV: makeKv(),
+    OAUTH_KV: oauthKv,
+    OAUTH_TOKENS: makeOAuthTokens({}, oauthKv),
     GITHUB_OAUTH_KV: makeKv(),
     GUAVA_OAUTH_KV: makeKv(),
     MATRIX_OAUTH_KV: makeKv(),
@@ -763,6 +849,7 @@ test('proxyMatrix lists chats, reads, searches, and sends messages with CF Acces
 
 test('guava OAuth PAR + PKCE flow and token refresh rotation', async () => {
   const kv = makeKv()
+  const tokens = makeOAuthTokens()
   const config: GuavaConfig = {
     apiUrl: 'https://api-test.guavahealth.com',
     clientId: 'guava_test_client_123',
@@ -770,6 +857,7 @@ test('guava OAuth PAR + PKCE flow and token refresh rotation', async () => {
     scopes: 'offline_access launch/patient profile patient/sleep.rs',
     redirectUri: 'https://guava.mcp.dmit.ro/oauth/callback',
     kv,
+    tokens,
   }
 
   let parBody = new URLSearchParams()
@@ -884,19 +972,25 @@ test('guava OAuth PAR + PKCE flow and token refresh rotation', async () => {
     'https://api-test.guavahealth.com/v1/sleep/_search?after=p2',
   )
 
-  const stored = JSON.parse(
-    (await kv.get(`guava:token:${finished.props.guavaGrantId}`)) ?? '{}',
-  )
+  const stored = await tokens
+    .getByName(`guava:${finished.props.guavaGrantId}`)
+    .getToken({
+      tokenUrl: `${config.apiUrl}/oauth/token`,
+      clientId: config.clientId,
+      clientSecret: config.clientSecret,
+      missingMessage: 'missing',
+      errorPrefix: 'err',
+    })
   expect(stored.refresh_token).toBe('rt-2')
 })
 
 test('proxyGuava splits high-volume metrics and checks next_url', async () => {
-  const kv = makeKv({
-    'guava:token:g1': JSON.stringify({
+  const tokens = makeOAuthTokens({
+    'guava:g1': {
       access_token: 'at-live',
       refresh_token: 'rt-live',
       expires_at: Date.now() + 3600_000,
-    }),
+    },
   })
   const config: GuavaConfig = {
     apiUrl: 'https://api-test.guavahealth.com',
@@ -904,7 +998,8 @@ test('proxyGuava splits high-volume metrics and checks next_url', async () => {
     clientSecret: 'csec',
     scopes: 'offline_access',
     redirectUri: 'https://guava.mcp.dmit.ro/oauth/callback',
-    kv,
+    kv: makeKv(),
+    tokens,
   }
 
   const seenTypes: string[] = []
@@ -957,53 +1052,91 @@ test('proxyGuava splits high-volume metrics and checks next_url', async () => {
   expect(badPath.result.isError).toBe(true)
   expect(badPath.result.content[0].text).toContain('path')
 
-  // Concurrent multi-batch get_metrics deduplicates refresh-token rotation.
-  await kv.put(
-    'guava:token:g2',
-    JSON.stringify({
-      access_token: 'at-old',
-      refresh_token: 'rt-1',
-      expires_at: Date.now() + 1000,
-    }),
-  )
+  // Concurrent tool calls (proactive refresh and 401 retry) coalesce onto one
+  // refresh-token rotation and never reuse a spent refresh token.
+  await tokens.getByName('guava:g2').save({
+    access_token: 'at-old',
+    refresh_token: 'rt-1',
+    expires_at: Date.now() + 1000,
+  })
+  const usedRefreshTokens = new Set<string>()
   let refreshCount = 0
+  let tokenVersion = 1
   vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
     const url = String(input)
     if (url === 'https://api-test.guavahealth.com/oauth/token') {
+      const rt =
+        new URLSearchParams(String(init?.body ?? '')).get('refresh_token') ?? ''
+      if (usedRefreshTokens.has(rt)) {
+        return new Response('Refresh token reuse detected. Grant revoked.', {
+          status: 400,
+        })
+      }
+      usedRefreshTokens.add(rt)
       refreshCount++
+      await new Promise(resolve => setTimeout(resolve, 10))
+      tokenVersion++
       return Response.json({
-        access_token: 'at-new',
-        refresh_token: 'rt-2',
+        access_token: `at-${tokenVersion}`,
+        refresh_token: `rt-${tokenVersion}`,
         expires_in: 3600,
       })
     }
     if (url === 'https://api-test.guavahealth.com/v1/metrics/_search') {
-      expect(new Headers(init?.headers).get('authorization')).toBe(
-        'Bearer at-new',
-      )
-      return Response.json({entries: []})
+      const auth = new Headers(init?.headers).get('authorization')
+      if (auth === 'Bearer at-2') return Response.json({entries: []})
+      return new Response('Unauthorized', {status: 401})
+    }
+    if (url === 'https://api-test.guavahealth.com/v1/sleep/_search') {
+      const auth = new Headers(init?.headers).get('authorization')
+      if (auth === 'Bearer at-2') return Response.json({entries: []})
+      return new Response('Unauthorized', {status: 401})
+    }
+    if (url === 'https://api-test.guavahealth.com/v1/water/_search') {
+      const auth = new Headers(init?.headers).get('authorization')
+      if (auth === 'Bearer at-3') return Response.json({entries: []})
+      return new Response('Unauthorized', {status: 401})
     }
     throw new Error(`Unexpected fetch: ${url}`)
   })
-  const dedup = await proxyGuava(
-    new Request('https://guava.mcp.dmit.ro/', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: {
-          name: 'get_metrics',
-          arguments: {types: ['steps', 'heart_rate', 'steps']},
-        },
+  const makeCall = (id: number, name: string, args: Record<string, unknown>) =>
+    proxyGuava(
+      new Request('https://guava.mcp.dmit.ro/', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: {name, arguments: args},
+        }),
       }),
-    }),
-    config,
-    {guavaGrantId: 'g2'},
-  )
-  expect(dedup.status).toBe(200)
+      config,
+      {guavaGrantId: 'g2'},
+    )
+
+  const proactive = await Promise.all([
+    makeCall(2, 'get_metrics', {types: ['steps', 'heart_rate', 'steps']}),
+    makeCall(3, 'get_sleep', {}),
+    makeCall(4, 'get_sleep', {}),
+  ])
+  for (const res of proactive) {
+    const rpc = await res.json<{result: {isError?: boolean}}>()
+    expect(rpc.result.isError).toBeUndefined()
+  }
   expect(refreshCount).toBe(1)
+
+  // Parallel 401 retries on a revoked access token also rotate only once.
+  const retries = await Promise.all([
+    makeCall(5, 'get_water', {}),
+    makeCall(6, 'get_water', {}),
+    makeCall(7, 'get_water', {}),
+  ])
+  for (const res of retries) {
+    const rpc = await res.json<{result: {isError?: boolean}}>()
+    expect(rpc.result.isError).toBeUndefined()
+  }
+  expect(refreshCount).toBe(2)
 })
 
 test('guava federated OAuth works end-to-end through worker.fetch', async () => {

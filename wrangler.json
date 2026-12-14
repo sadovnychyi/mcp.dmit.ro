@@ -30,5 +30,9 @@
     {"binding": "MATRIX_OAUTH_KV"},
     {"binding": "NOMADS_OAUTH_KV"},
     {"binding": "SHOP_OAUTH_KV"}
-  ]
+  ],
+  "durable_objects": {
+    "bindings": [{"name": "OAUTH_TOKENS", "class_name": "OAuthTokenStore"}]
+  },
+  "migrations": [{"tag": "v1", "new_sqlite_classes": ["OAuthTokenStore"]}]
 }

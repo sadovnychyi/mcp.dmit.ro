@@ -9,9 +9,11 @@ import {proxyGurkerl} from '#gurkerl'
 import {proxyMatrix} from '#matrix'
 import {proxyRemote} from '#proxy'
 import {proxyShop} from '#shop'
+import type {OAuthTokenStore} from '#tokens'
 
 export interface ServiceEnv {
   OAUTH_KV: KVNamespace
+  OAUTH_TOKENS?: DurableObjectNamespace<OAuthTokenStore>
   GUAVA_API_URL?: string
   GUAVA_CLIENT_ID?: string
   GUAVA_CLIENT_SECRET?: string
@@ -61,7 +63,12 @@ interface Service {
 }
 
 function guavaConfig(env: ServiceEnv): GuavaConfig | null {
-  if (!env.GUAVA_API_URL || !env.GUAVA_CLIENT_ID || !env.GUAVA_CLIENT_SECRET) {
+  if (
+    !env.GUAVA_API_URL ||
+    !env.GUAVA_CLIENT_ID ||
+    !env.GUAVA_CLIENT_SECRET ||
+    !env.OAUTH_TOKENS
+  ) {
     return null
   }
   return {
@@ -71,6 +78,7 @@ function guavaConfig(env: ServiceEnv): GuavaConfig | null {
     scopes: env.GUAVA_SCOPES ?? DEFAULT_GUAVA_SCOPES,
     redirectUri: 'https://guava.mcp.dmit.ro/oauth/callback',
     kv: env.OAUTH_KV,
+    tokens: env.OAUTH_TOKENS,
   }
 }
 
@@ -108,7 +116,10 @@ export const services = {
     kv: 'OAUTH_KV',
     name: 'Gurkerl',
     icon: 'https://www.gurkerl.at/favicon/at/apple-touch-icon.png',
-    fetch: (request, env) => proxyGurkerl(request, env.OAUTH_KV),
+    fetch: (request, env) =>
+      env.OAUTH_TOKENS
+        ? proxyGurkerl(request, env.OAUTH_TOKENS)
+        : new Response('Gurkerl is not configured', {status: 503}),
   },
   github: {
     kv: 'GITHUB_OAUTH_KV',

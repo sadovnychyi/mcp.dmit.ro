@@ -1,3 +1,9 @@
+import type {
+  OAuthRefreshConfig,
+  OAuthTokenRecord,
+  OAuthTokenStore,
+} from '#tokens'
+
 export interface GuavaConfig {
   apiUrl: string
   clientId: string
@@ -5,18 +11,11 @@ export interface GuavaConfig {
   scopes: string
   redirectUri: string
   kv: KVNamespace
+  tokens: DurableObjectNamespace<OAuthTokenStore>
 }
 
 export interface GuavaGrantProps {
   guavaGrantId: string
-}
-
-interface GuavaTokenRecord {
-  access_token: string
-  refresh_token?: string
-  expires_at: number
-  scope?: string
-  patient?: string
 }
 
 interface GuavaPendingAuth<TAuthRequest> {
@@ -53,10 +52,7 @@ export const DEFAULT_GUAVA_SCOPES = [
 ].join(' ')
 
 const AUTHORIZE_URL = 'https://guavahealth.com/oauth/authorize'
-const REFRESH_BUFFER_MS = 5 * 60_000
 const STATE_TTL_SECONDS = 600
-const TOKEN_TTL_SECONDS = 90 * 24 * 3600
-const inFlightRefreshes = new Map<string, Promise<GuavaTokenRecord>>()
 
 const METRIC_TYPES = [
   'resting_heart_rate',
@@ -343,8 +339,18 @@ function stateKey(state: string): string {
   return `guava:state:${state}`
 }
 
-function tokenKey(grantId: string): string {
-  return `guava:token:${grantId}`
+function guavaTokenName(grantId: string): string {
+  return `guava:${grantId}`
+}
+
+function guavaRefreshConfig(config: GuavaConfig): OAuthRefreshConfig {
+  return {
+    tokenUrl: `${config.apiUrl}/oauth/token`,
+    clientId: config.clientId,
+    clientSecret: config.clientSecret,
+    missingMessage: 'Guava session expired; reconnect in Gemini.',
+    errorPrefix: 'Guava token refresh failed',
+  }
 }
 
 function validateNextUrl(
@@ -502,16 +508,14 @@ export async function finishGuavaAuth<TAuthRequest>(
   }
 
   const guavaGrantId = crypto.randomUUID()
-  const record: GuavaTokenRecord = {
+  const record: OAuthTokenRecord = {
     access_token: body.access_token,
     refresh_token: body.refresh_token,
     expires_at: Date.now() + (body.expires_in ?? 3600) * 1000,
     scope: body.scope,
     patient: body.patient,
   }
-  await config.kv.put(tokenKey(guavaGrantId), JSON.stringify(record), {
-    expirationTtl: TOKEN_TTL_SECONDS,
-  })
+  await config.tokens.getByName(guavaTokenName(guavaGrantId)).save(record)
 
   return {
     authRequest,
@@ -524,90 +528,14 @@ export async function finishGuavaAuth<TAuthRequest>(
   }
 }
 
-async function readToken(
-  kv: KVNamespace,
-  grantId: string,
-): Promise<GuavaTokenRecord> {
-  const raw = await kv.get(tokenKey(grantId))
-  if (!raw) throw new Error('Guava session expired; reconnect in Gemini.')
-  return JSON.parse(raw) as GuavaTokenRecord
-}
-
-async function refreshToken(
-  config: GuavaConfig,
-  grantId: string,
-  record: GuavaTokenRecord,
-): Promise<GuavaTokenRecord> {
-  const existing = inFlightRefreshes.get(grantId)
-  if (existing) return existing
-
-  const promise = (async () => {
-    if (!record.refresh_token) {
-      throw new Error(
-        'Guava token expired with no refresh token; reconnect in Gemini.',
-      )
-    }
-    const res = await fetch(`${config.apiUrl}/oauth/token`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: new URLSearchParams({
-        grant_type: 'refresh_token',
-        refresh_token: record.refresh_token,
-        client_id: config.clientId,
-        client_secret: config.clientSecret,
-      }),
-    })
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '')
-      const msg = `Guava token refresh failed (HTTP ${res.status})`
-      throw new Error(`${msg}: ${detail.slice(0, 300)}`)
-    }
-
-    const body = (await res.json()) as {
-      access_token?: string
-      refresh_token?: string
-      expires_in?: number
-      scope?: string
-      patient?: string
-    }
-    if (!body.access_token) {
-      throw new Error('Guava refresh response missing access_token')
-    }
-
-    const updated: GuavaTokenRecord = {
-      access_token: body.access_token,
-      refresh_token: body.refresh_token ?? record.refresh_token,
-      expires_at: Date.now() + (body.expires_in ?? 3600) * 1000,
-      scope: body.scope ?? record.scope,
-      patient: body.patient ?? record.patient,
-    }
-    // Guava rotates refresh tokens on every refresh; persist before use.
-    await config.kv.put(tokenKey(grantId), JSON.stringify(updated), {
-      expirationTtl: TOKEN_TTL_SECONDS,
-    })
-    return updated
-  })()
-
-  inFlightRefreshes.set(grantId, promise)
-  try {
-    return await promise
-  } finally {
-    inFlightRefreshes.delete(grantId)
-  }
-}
-
 async function getValidToken(
   config: GuavaConfig,
   grantId: string,
-): Promise<GuavaTokenRecord> {
-  const record = await readToken(config.kv, grantId)
-  if (Date.now() >= record.expires_at - REFRESH_BUFFER_MS) {
-    return refreshToken(config, grantId, record)
-  }
-  return record
+  failedAccessToken?: string,
+): Promise<OAuthTokenRecord> {
+  return config.tokens
+    .getByName(guavaTokenName(grantId))
+    .getToken(guavaRefreshConfig(config), failedAccessToken)
 }
 
 async function guavaFetch<T>(
@@ -627,11 +555,7 @@ async function guavaFetch<T>(
   let res = await send()
   if (res.status === 401) {
     await res.body?.cancel()
-    const latest = await readToken(config.kv, grantId)
-    token =
-      latest.access_token !== token.access_token
-        ? latest
-        : await refreshToken(config, grantId, latest)
+    token = await getValidToken(config, grantId, token.access_token)
     res = await send()
   }
 
@@ -703,7 +627,7 @@ async function callTool(
       grantId,
       `${config.apiUrl}/v1/me`,
     )
-    const token = await readToken(config.kv, grantId)
+    const token = await getValidToken(config, grantId)
     return {
       ...me,
       patient: token.patient ?? null,

@@ -7,6 +7,9 @@ import {
 } from '@cloudflare/workers-oauth-provider'
 import {verifyAccessJwt} from '#access'
 import {type FederatedOAuth, type ServiceEnv, services} from '#services'
+import {OAuthTokenStore} from '#tokens'
+
+export {OAuthTokenStore}
 
 interface Env extends ServiceEnv {
   GITHUB_OAUTH_KV: KVNamespace
