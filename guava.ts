@@ -28,6 +28,21 @@ interface GuavaSearchResponse {
   link?: {relation?: string; url?: string}[]
 }
 
+const FHIR_RESOURCES = [
+  'Patient',
+  'Practitioner',
+  'AllergyIntolerance',
+  'Condition',
+  'Observation',
+  'DiagnosticReport',
+  'DocumentReference',
+  'Encounter',
+  'Procedure',
+  'MedicationRequest',
+  'Immunization',
+  'Binary',
+] as const
+
 export const DEFAULT_GUAVA_SCOPES = [
   'offline_access',
   'launch/patient',
@@ -49,6 +64,7 @@ export const DEFAULT_GUAVA_SCOPES = [
   'patient/body_composition.rs',
   'patient/nutrition.rs',
   'patient/water.rs',
+  ...FHIR_RESOURCES.map(r => `patient/${r}.rs`),
 ].join(' ')
 
 const AUTHORIZE_URL = 'https://guavahealth.com/oauth/authorize'
@@ -85,21 +101,6 @@ const HIGH_VOLUME_METRICS = new Set<string>([
   'blood_glucose',
   'heart_rate',
 ])
-
-const FHIR_RESOURCES = [
-  'Patient',
-  'Practitioner',
-  'AllergyIntolerance',
-  'Condition',
-  'Observation',
-  'DiagnosticReport',
-  'DocumentReference',
-  'Encounter',
-  'Procedure',
-  'MedicationRequest',
-  'Immunization',
-  'Binary',
-] as const
 
 const METRIC_SET = new Set<string>(METRIC_TYPES)
 const FHIR_SET = new Set<string>(FHIR_RESOURCES)
