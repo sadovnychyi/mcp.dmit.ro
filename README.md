@@ -20,6 +20,8 @@ npm install
 Set each required Worker secret with `npx wrangler secret put NAME`. Then
 connect the URL in Gemini and sign in through Cloudflare Access.
 
+- `https://guava.mcp.dmit.ro` — `GUAVA_CLIENT_SECRET` (federated Guava OAuth
+  2.1 with PAR + PKCE; each user authenticates with their own Guava account)
 - `https://gurkerl.mcp.dmit.ro` — first deployment opens browser login
 - `https://shop.mcp.dmit.ro` — guest product and store search
 - `https://nomads.mcp.dmit.ro` — `NOMADS_USERNAME`,

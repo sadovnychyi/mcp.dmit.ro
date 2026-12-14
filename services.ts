@@ -1,3 +1,10 @@
+import {
+  DEFAULT_GUAVA_SCOPES,
+  finishGuavaAuth,
+  type GuavaConfig,
+  proxyGuava,
+  startGuavaAuth,
+} from '#guava'
 import {proxyGurkerl} from '#gurkerl'
 import {proxyMatrix} from '#matrix'
 import {proxyRemote} from '#proxy'
@@ -5,6 +12,10 @@ import {proxyShop} from '#shop'
 
 export interface ServiceEnv {
   OAUTH_KV: KVNamespace
+  GUAVA_API_URL?: string
+  GUAVA_CLIENT_ID?: string
+  GUAVA_CLIENT_SECRET?: string
+  GUAVA_SCOPES?: string
   NOMADS_USERNAME?: string
   NOMADS_KEY?: string
   GITHUB_MCP_TOKEN?: string
@@ -16,19 +27,83 @@ export interface ServiceEnv {
   RELAY_SERVICE_ACCOUNT?: string
 }
 
+export interface FederatedOAuth {
+  authorizePath: string
+  callbackPath: string
+  start<T>(env: ServiceEnv, authRequest: T): Promise<Response>
+  finish<T>(
+    request: Request,
+    env: ServiceEnv,
+  ): Promise<{
+    authRequest: T
+    userId: string
+    props: unknown
+    metadata: Record<string, unknown>
+  }>
+}
+
 interface Service {
   kv:
     | 'OAUTH_KV'
     | 'GITHUB_OAUTH_KV'
+    | 'GUAVA_OAUTH_KV'
     | 'MATRIX_OAUTH_KV'
     | 'NOMADS_OAUTH_KV'
     | 'SHOP_OAUTH_KV'
   name: string
   icon: string
-  fetch(request: Request, env: ServiceEnv): Promise<Response> | Response
+  oauth?: FederatedOAuth
+  fetch(
+    request: Request,
+    env: ServiceEnv,
+    props?: unknown,
+  ): Promise<Response> | Response
+}
+
+function guavaConfig(env: ServiceEnv): GuavaConfig | null {
+  if (!env.GUAVA_API_URL || !env.GUAVA_CLIENT_ID || !env.GUAVA_CLIENT_SECRET) {
+    return null
+  }
+  return {
+    apiUrl: env.GUAVA_API_URL.replace(/\/+$/, ''),
+    clientId: env.GUAVA_CLIENT_ID,
+    clientSecret: env.GUAVA_CLIENT_SECRET,
+    scopes: env.GUAVA_SCOPES ?? DEFAULT_GUAVA_SCOPES,
+    redirectUri: 'https://guava.mcp.dmit.ro/oauth/callback',
+    kv: env.OAUTH_KV,
+  }
 }
 
 export const services = {
+  guava: {
+    kv: 'GUAVA_OAUTH_KV',
+    name: 'Guava',
+    icon: 'https://guavahealth.com/apple-touch-icon.png',
+    oauth: {
+      authorizePath: '/oauth/authorize',
+      callbackPath: '/oauth/callback',
+      start(env, authRequest) {
+        const config = guavaConfig(env)
+        if (!config) {
+          return Promise.resolve(
+            new Response('Guava is not configured', {status: 503}),
+          )
+        }
+        return startGuavaAuth(config, authRequest)
+      },
+      finish(request, env) {
+        const config = guavaConfig(env)
+        if (!config) throw new Error('Guava is not configured')
+        return finishGuavaAuth(request, config)
+      },
+    },
+    fetch: (request, env, props) => {
+      const config = guavaConfig(env)
+      return config
+        ? proxyGuava(request, config, props)
+        : new Response('Guava is not configured', {status: 503})
+    },
+  },
   gurkerl: {
     kv: 'OAUTH_KV',
     name: 'Gurkerl',

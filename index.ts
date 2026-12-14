@@ -6,10 +6,11 @@ import {
   OAuthResourceServer,
 } from '@cloudflare/workers-oauth-provider'
 import {verifyAccessJwt} from '#access'
-import {type ServiceEnv, services} from '#services'
+import {type FederatedOAuth, type ServiceEnv, services} from '#services'
 
 interface Env extends ServiceEnv {
   GITHUB_OAUTH_KV: KVNamespace
+  GUAVA_OAUTH_KV: KVNamespace
   MATRIX_OAUTH_KV: KVNamespace
   NOMADS_OAUTH_KV: KVNamespace
   SHOP_OAUTH_KV: KVNamespace
@@ -36,6 +37,18 @@ function isAllowedRedirectUri(uri: string): boolean {
   } catch {
     return false
   }
+}
+
+function handleAuthRequestError(error: unknown): Response {
+  if (error instanceof AuthorizationError) {
+    return error.redirectTo
+      ? Response.redirect(error.redirectTo, 302)
+      : new Response(error.description, {status: 400})
+  }
+  if (error instanceof CimdFetchError) {
+    return new Response('Client metadata could not be verified.', {status: 400})
+  }
+  throw error
 }
 
 async function handleAuthorize(
@@ -70,17 +83,57 @@ async function handleAuthorize(
     })
     return Response.redirect(redirectTo, 302)
   } catch (error) {
-    if (error instanceof AuthorizationError) {
-      return error.redirectTo
-        ? Response.redirect(error.redirectTo, 302)
-        : new Response(error.description, {status: 400})
+    return handleAuthRequestError(error)
+  }
+}
+
+async function handleFederatedAuthorize(
+  request: Request,
+  env: Env,
+  authorization: OAuthAuthorizationServer<Env>,
+  federated: FederatedOAuth,
+): Promise<Response> {
+  try {
+    const oauth = authorization.getOAuthApi(env)
+    const authRequest = await oauth.parseAuthRequest(request)
+    if (!isAllowedRedirectUri(authRequest.redirectUri)) {
+      return new Response('Redirect URI host is not allowed', {status: 403})
     }
-    if (error instanceof CimdFetchError) {
-      return new Response('Client metadata could not be verified.', {
-        status: 400,
-      })
+    return await federated.start(env, authRequest)
+  } catch (error) {
+    return handleAuthRequestError(error)
+  }
+}
+
+async function handleFederatedCallback(
+  request: Request,
+  env: Env,
+  authorization: OAuthAuthorizationServer<Env>,
+  federated: FederatedOAuth,
+): Promise<Response> {
+  try {
+    const oauth = authorization.getOAuthApi(env)
+    const {authRequest, userId, props, metadata} = await federated.finish<
+      Awaited<ReturnType<typeof oauth.parseAuthRequest>>
+    >(request, env)
+    if (!isAllowedRedirectUri(authRequest.redirectUri)) {
+      return new Response('Redirect URI host is not allowed', {status: 403})
     }
-    throw error
+    const requested = authRequest.scope.filter(s => SCOPES.includes(s))
+    const scope = requested.length > 0 ? requested : REQUIRED_SCOPES
+    const {redirectTo} = await oauth.completeAuthorization({
+      request: authRequest,
+      userId: encodeURIComponent(userId),
+      metadata,
+      scope,
+      props,
+    })
+    return Response.redirect(redirectTo, 302)
+  } catch (error) {
+    return new Response(
+      error instanceof Error ? error.message : 'OAuth callback failed',
+      {status: 400},
+    )
   }
 }
 
@@ -93,8 +146,12 @@ const routes = new Map<
 for (const [name, service] of Object.entries(services)) {
   const issuer = `https://${name}.mcp.dmit.ro`
   const resource = `${issuer}/`
-  // Cloudflare Access protects /authorize and its descendants on this host.
-  const authorizeEndpoint = `${ORIGIN}/authorize/${name}`
+  // Federated OAuth services authenticate directly with their upstream IdP;
+  // others rely on Cloudflare Access on mcp.dmit.ro/authorize/*.
+  const federated = 'oauth' in service ? service.oauth : undefined
+  const authorizeEndpoint = federated
+    ? `${issuer}${federated.authorizePath}`
+    : `${ORIGIN}/authorize/${name}`
   const tokenEndpoint = `${issuer}/oauth/token`
   const clientRegistrationEndpoint = `${issuer}/register`
   const authorization = new OAuthAuthorizationServer<Env>({
@@ -131,10 +188,10 @@ for (const [name, service] of Object.entries(services)) {
     validateToken: env => (resource, token) =>
       authorization.validateToken(resource, token, env),
     handler: {
-      fetch(request, env, {auth}) {
+      fetch(request, env, {auth, props}) {
         if (!auth.scope.includes('mcp:tools'))
           return insufficientScope(auth, REQUIRED_SCOPES)
-        return service.fetch(request, env)
+        return service.fetch(request, env, props)
       },
     },
   })
@@ -189,9 +246,18 @@ for (const [name, service] of Object.entries(services)) {
     })
   })
   routes.set(`${issuer}/.well-known/oauth-protected-resource`, mcp)
-  routes.set(authorizeEndpoint, (req, env) =>
-    handleAuthorize(req, scoped(env), authorization),
-  )
+  if (federated) {
+    routes.set(authorizeEndpoint, (req, env) =>
+      handleFederatedAuthorize(req, scoped(env), authorization, federated),
+    )
+    routes.set(`${issuer}${federated.callbackPath}`, (req, env) =>
+      handleFederatedCallback(req, scoped(env), authorization, federated),
+    )
+  } else {
+    routes.set(authorizeEndpoint, (req, env) =>
+      handleAuthorize(req, scoped(env), authorization),
+    )
+  }
   routes.set(tokenEndpoint, oauth)
   routes.set(clientRegistrationEndpoint, oauth)
   routes.set(issuer + discovery, oauth)

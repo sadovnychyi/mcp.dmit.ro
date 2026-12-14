@@ -1,5 +1,11 @@
 import {afterEach, expect, test, vi} from 'vitest'
 import {verifyAccessJwt} from '#access'
+import {
+  finishGuavaAuth,
+  type GuavaConfig,
+  proxyGuava,
+  startGuavaAuth,
+} from '#guava'
 import {proxyGurkerl} from '#gurkerl'
 import worker from '#index'
 import {proxyMatrix} from '#matrix'
@@ -19,9 +25,23 @@ afterEach(() => {
 function makeKv(initial: Record<string, string> = {}): KVNamespace {
   const store = new Map(Object.entries(initial))
   return {
-    get: async (key: string) => store.get(key) ?? null,
+    get: async (key: string, opts?: string | {type?: string}) => {
+      const val = store.get(key) ?? null
+      const type = typeof opts === 'string' ? opts : opts?.type
+      return val !== null && type === 'json' ? JSON.parse(val) : val
+    },
     put: async (key: string, value: string) => {
       store.set(key, value)
+    },
+    delete: async (key: string) => {
+      store.delete(key)
+    },
+    list: async (opts?: {prefix?: string}) => {
+      const prefix = opts?.prefix ?? ''
+      const keys = [...store.keys()]
+        .filter(name => name.startsWith(prefix))
+        .map(name => ({name}))
+      return {keys, list_complete: true, cacheStatus: null}
     },
   } as unknown as KVNamespace
 }
@@ -352,6 +372,7 @@ function workerEnv() {
   return {
     OAUTH_KV: makeKv(),
     GITHUB_OAUTH_KV: makeKv(),
+    GUAVA_OAUTH_KV: makeKv(),
     MATRIX_OAUTH_KV: makeKv(),
     NOMADS_OAUTH_KV: makeKv(),
     SHOP_OAUTH_KV: makeKv(),
@@ -431,7 +452,10 @@ test('Gemini can discover a distinct OAuth issuer for each service', async () =>
       registration_endpoint: string
     }>()
     expect(doc.issuer).toBe(issuer)
-    expect((await get(doc.authorization_endpoint)).status).toBe(401)
+    const isFederated = 'oauth' in services[path as keyof typeof services]
+    expect((await get(doc.authorization_endpoint)).status).toBe(
+      isFederated ? 400 : 401,
+    )
     const registration = await worker.fetch(
       new Request(doc.registration_endpoint, {
         method: 'POST',
@@ -735,4 +759,394 @@ test('proxyMatrix lists chats, reads, searches, and sends messages with CF Acces
     {OAUTH_KV: makeKv()},
   )
   expect(unconfigured.status).toBe(503)
+})
+
+test('guava OAuth PAR + PKCE flow and token refresh rotation', async () => {
+  const kv = makeKv()
+  const config: GuavaConfig = {
+    apiUrl: 'https://api-test.guavahealth.com',
+    clientId: 'guava_test_client_123',
+    clientSecret: 'secret_xyz',
+    scopes: 'offline_access launch/patient profile patient/sleep.rs',
+    redirectUri: 'https://guava.mcp.dmit.ro/oauth/callback',
+    kv,
+  }
+
+  let parBody = new URLSearchParams()
+  let tokenBody = new URLSearchParams()
+  let refreshCalls = 0
+  let sleepCalls = 0
+
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    const url = String(input)
+    if (url === 'https://api-test.guavahealth.com/oauth/par') {
+      parBody = new URLSearchParams(String(init?.body ?? ''))
+      return Response.json({
+        request_uri: 'urn:ietf:params:oauth:request_uri:abc',
+        expires_in: 600,
+      })
+    }
+    if (url === 'https://api-test.guavahealth.com/oauth/token') {
+      tokenBody = new URLSearchParams(String(init?.body ?? ''))
+      if (tokenBody.get('grant_type') === 'authorization_code') {
+        return Response.json({
+          access_token: 'at-1',
+          refresh_token: 'rt-1',
+          expires_in: 1,
+          scope: config.scopes,
+          patient: 'pat-42',
+        })
+      }
+      refreshCalls++
+      expect(tokenBody.get('refresh_token')).toBe('rt-1')
+      return Response.json({
+        access_token: 'at-2',
+        refresh_token: 'rt-2',
+        expires_in: 3600,
+      })
+    }
+    if (url === 'https://api-test.guavahealth.com/v1/sleep/_search') {
+      sleepCalls++
+      const auth = new Headers(init?.headers).get('authorization')
+      expect(auth).toBe('Bearer at-2')
+      return Response.json({
+        entries: [
+          {
+            source: 'fitbit.com',
+            start_time: '2026-12-13T23:00:00Z',
+            end_time: '2026-12-14T07:00:00Z',
+            seconds_deep: 4200,
+            stages: [
+              {start: '2026-12-13T23:00:00Z', stage: 'light', seconds: 600},
+            ],
+          },
+        ],
+        link: [
+          {
+            relation: 'next',
+            url: 'https://api-test.guavahealth.com/v1/sleep/_search?after=p2',
+          },
+        ],
+      })
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  })
+
+  const redirect = await startGuavaAuth(config, {
+    redirectUri: 'https://oauth-redirect.googleusercontent.com/r/1',
+  })
+  expect(redirect.status).toBe(302)
+  expect(parBody.get('code_challenge_method')).toBe('S256')
+  expect(parBody.get('aud')).toBe('https://api-test.guavahealth.com/fhir/R4')
+  const state = parBody.get('state') ?? ''
+  expect(state.length).toBeGreaterThan(10)
+  expect(redirect.headers.get('location')).toBe(
+    'https://guavahealth.com/oauth/authorize?' +
+      'client_id=guava_test_client_123&' +
+      'request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Aabc',
+  )
+
+  const finished = await finishGuavaAuth<{redirectUri: string}>(
+    new Request(
+      `https://guava.mcp.dmit.ro/oauth/callback?code=code-1&state=${state}`,
+    ),
+    config,
+  )
+  expect(finished.userId).toBe('pat-42')
+  expect(tokenBody.get('code')).toBe('code-1')
+  expect(tokenBody.get('code_verifier')).toBeTruthy()
+
+  // Calling sleep triggers proactive refresh (expires_in=1s < 5m buffer)
+  // and strips stages by default.
+  const res = await proxyGuava(
+    new Request('https://guava.mcp.dmit.ro/', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {name: 'get_sleep', arguments: {}},
+      }),
+    }),
+    config,
+    finished.props,
+  )
+  const rpc = (await res.json()) as {
+    result: {content: {text: string}[]}
+  }
+  const parsed = JSON.parse(rpc.result.content[0].text)
+  expect(refreshCalls).toBe(1)
+  expect(sleepCalls).toBe(1)
+  expect(parsed.entries[0].stages).toBeUndefined()
+  expect(parsed.entries[0].seconds_deep).toBe(4200)
+  expect(parsed.next_url).toBe(
+    'https://api-test.guavahealth.com/v1/sleep/_search?after=p2',
+  )
+
+  const stored = JSON.parse(
+    (await kv.get(`guava:token:${finished.props.guavaGrantId}`)) ?? '{}',
+  )
+  expect(stored.refresh_token).toBe('rt-2')
+})
+
+test('proxyGuava splits high-volume metrics and checks next_url', async () => {
+  const kv = makeKv({
+    'guava:token:g1': JSON.stringify({
+      access_token: 'at-live',
+      refresh_token: 'rt-live',
+      expires_at: Date.now() + 3600_000,
+    }),
+  })
+  const config: GuavaConfig = {
+    apiUrl: 'https://api-test.guavahealth.com',
+    clientId: 'cid',
+    clientSecret: 'csec',
+    scopes: 'offline_access',
+    redirectUri: 'https://guava.mcp.dmit.ro/oauth/callback',
+    kv,
+  }
+
+  const seenTypes: string[] = []
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    const url = String(input)
+    if (url === 'https://api-test.guavahealth.com/v1/metrics/_search') {
+      const types =
+        new URLSearchParams(String(init?.body ?? '')).get('types') ?? ''
+      seenTypes.push(types)
+      return Response.json({entries: [{type: types, value: 1}]})
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  })
+
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const res = await proxyGuava(
+      new Request('https://guava.mcp.dmit.ro/', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {name, arguments: args},
+        }),
+      }),
+      config,
+      {guavaGrantId: 'g1'},
+    )
+    return (await res.json()) as {
+      result: {isError?: boolean; content: {text: string}[]}
+    }
+  }
+
+  const multi = await call('get_metrics', {
+    types: ['resting_heart_rate', 'weight', 'height'],
+  })
+  expect(multi.result.isError).toBeUndefined()
+  expect(seenTypes.sort()).toEqual(['resting_heart_rate', 'weight,height'])
+
+  const ssrf = await call('search_fhir', {
+    next_url: 'https://evil.example/steal',
+  })
+  expect(ssrf.result.isError).toBe(true)
+  expect(ssrf.result.content[0].text).toContain('origin')
+
+  const badPath = await call('get_sleep', {
+    next_url: 'https://api-test.guavahealth.com/oauth/revoke',
+  })
+  expect(badPath.result.isError).toBe(true)
+  expect(badPath.result.content[0].text).toContain('path')
+
+  // Concurrent multi-batch get_metrics deduplicates refresh-token rotation.
+  await kv.put(
+    'guava:token:g2',
+    JSON.stringify({
+      access_token: 'at-old',
+      refresh_token: 'rt-1',
+      expires_at: Date.now() + 1000,
+    }),
+  )
+  let refreshCount = 0
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    const url = String(input)
+    if (url === 'https://api-test.guavahealth.com/oauth/token') {
+      refreshCount++
+      return Response.json({
+        access_token: 'at-new',
+        refresh_token: 'rt-2',
+        expires_in: 3600,
+      })
+    }
+    if (url === 'https://api-test.guavahealth.com/v1/metrics/_search') {
+      expect(new Headers(init?.headers).get('authorization')).toBe(
+        'Bearer at-new',
+      )
+      return Response.json({entries: []})
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  })
+  const dedup = await proxyGuava(
+    new Request('https://guava.mcp.dmit.ro/', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'get_metrics',
+          arguments: {types: ['steps', 'heart_rate', 'steps']},
+        },
+      }),
+    }),
+    config,
+    {guavaGrantId: 'g2'},
+  )
+  expect(dedup.status).toBe(200)
+  expect(refreshCount).toBe(1)
+})
+
+test('guava federated OAuth works end-to-end through worker.fetch', async () => {
+  const env = {
+    ...workerEnv(),
+    GUAVA_API_URL: 'https://api.guavahealth.com',
+    GUAVA_CLIENT_ID: 'guava_live_cid',
+    GUAVA_CLIENT_SECRET: 'guava_live_secret',
+  }
+  const send = (req: Request) => worker.fetch(req, env, {} as ExecutionContext)
+
+  const unconfigured = await worker.fetch(
+    new Request('https://guava.mcp.dmit.ro/oauth/authorize'),
+    workerEnv(),
+    {} as ExecutionContext,
+  )
+  expect(unconfigured.status).toBe(400)
+  expect(
+    (
+      await services.guava.fetch(
+        new Request('https://guava.mcp.dmit.ro/', {method: 'POST', body: '{}'}),
+        {OAUTH_KV: makeKv()},
+        undefined,
+      )
+    ).status,
+  ).toBe(503)
+
+  const redirectUri = 'https://oauth-redirect.googleusercontent.com/r/guava'
+  const regRes = await send(
+    new Request('https://guava.mcp.dmit.ro/register', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: 'none',
+      }),
+    }),
+  )
+  expect(regRes.status).toBe(201)
+  const {client_id: clientId} = await regRes.json<{client_id: string}>()
+
+  const verifier = 'v'.repeat(48)
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(verifier),
+  )
+  const challenge = b64url(new Uint8Array(digest))
+
+  let guavaState = ''
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    const url = String(input)
+    if (url === 'https://api.guavahealth.com/oauth/par') {
+      guavaState =
+        new URLSearchParams(String(init?.body ?? '')).get('state') ?? ''
+      return Response.json({
+        request_uri: 'urn:ietf:params:oauth:request_uri:live1',
+        expires_in: 600,
+      })
+    }
+    if (url === 'https://api.guavahealth.com/oauth/token') {
+      return Response.json({
+        access_token: 'guava-at',
+        refresh_token: 'guava-rt',
+        expires_in: 3600,
+        scope: 'profile',
+        patient: 'pat-live',
+      })
+    }
+    if (url === 'https://api.guavahealth.com/v1/me') {
+      expect(new Headers(init?.headers).get('authorization')).toBe(
+        'Bearer guava-at',
+      )
+      return Response.json({profile: {id: 'p1', given_name: 'Dmytro'}})
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  })
+
+  const authUrl = `https://guava.mcp.dmit.ro/oauth/authorize?${new URLSearchParams(
+    {
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      scope: 'mcp:tools',
+      state: 'gemini-state',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      resource: 'https://guava.mcp.dmit.ro/',
+    },
+  )}`
+  const authRes = await send(new Request(authUrl))
+  expect(authRes.status).toBe(302)
+  expect(authRes.headers.get('location')).toContain(
+    'https://guavahealth.com/oauth/authorize?',
+  )
+
+  const cbRes = await send(
+    new Request(
+      `https://guava.mcp.dmit.ro/oauth/callback?code=g-code&state=${guavaState}`,
+    ),
+  )
+  expect(cbRes.status).toBe(302)
+  const geminiRedirect = new URL(cbRes.headers.get('location') ?? '')
+  expect(geminiRedirect.origin + geminiRedirect.pathname).toBe(redirectUri)
+  const mcpCode = geminiRedirect.searchParams.get('code') ?? ''
+  expect(mcpCode).toBeTruthy()
+
+  const tokRes = await send(
+    new Request('https://guava.mcp.dmit.ro/oauth/token', {
+      method: 'POST',
+      headers: {'content-type': 'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: mcpCode,
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+        resource: 'https://guava.mcp.dmit.ro/',
+      }),
+    }),
+  )
+  expect(tokRes.status).toBe(200)
+  const {access_token: mcpToken} = await tokRes.json<{access_token: string}>()
+
+  const mcpRes = await send(
+    new Request('https://guava.mcp.dmit.ro/', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${mcpToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {name: 'get_profile', arguments: {}},
+      }),
+    }),
+  )
+  expect(mcpRes.status).toBe(200)
+  const rpc = await mcpRes.json<{result: {content: {text: string}[]}}>()
+  expect(JSON.parse(rpc.result.content[0].text)).toEqual({
+    profile: {id: 'p1', given_name: 'Dmytro'},
+    patient: 'pat-live',
+    scope: 'profile',
+  })
 })
