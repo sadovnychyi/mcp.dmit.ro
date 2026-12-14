@@ -56,13 +56,20 @@ const PLATFORMS = [
 
 type Platform = (typeof PLATFORMS)[number]
 
+const READ_ONLY = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const
+
 const TOOLS = [
   {
     name: 'list_chats',
     description:
       'List chats and their room_id values, sorted by most recent message. ' +
       'Call this first to find a person or group before reading or sending.',
-    annotations: {readOnlyHint: true},
+    annotations: READ_ONLY,
     inputSchema: {
       type: 'object',
       properties: {
@@ -91,7 +98,7 @@ const TOOLS = [
     description:
       'Read recent messages from a chat room in chronological order. ' +
       'Get room_id from list_chats or search_messages.',
-    annotations: {readOnlyHint: true},
+    annotations: READ_ONLY,
     inputSchema: {
       type: 'object',
       required: ['room_id'],
@@ -117,7 +124,7 @@ const TOOLS = [
   {
     name: 'search_messages',
     description: 'Full-text search across all bridged messaging platforms.',
-    annotations: {readOnlyHint: true},
+    annotations: READ_ONLY,
     inputSchema: {
       type: 'object',
       required: ['query'],
