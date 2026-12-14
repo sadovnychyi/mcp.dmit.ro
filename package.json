@@ -3,12 +3,8 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "imports": {
-    "#*": "./*.ts"
-  },
-  "dependencies": {
-    "@cloudflare/workers-oauth-provider": "^1.4.0"
-  },
+  "imports": {"#*": "./*.ts"},
+  "dependencies": {"@cloudflare/workers-oauth-provider": "^1.4.0"},
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
     "@cloudflare/workers-types": "^5.20261203.1",

@@ -24,6 +24,7 @@
       "trailingCommas": "all"
     }
   },
+  "json": {"formatter": {"expand": "never"}},
   "linter": {
     "enabled": true,
     "rules": {
@@ -47,14 +48,8 @@
           }
         }
       },
-      "suspicious": {
-        "noImportCycles": "error"
-      }
+      "suspicious": {"noImportCycles": "error"}
     }
   },
-  "vcs": {
-    "enabled": true,
-    "clientKind": "git",
-    "useIgnoreFile": true
-  }
+  "vcs": {"enabled": true, "clientKind": "git", "useIgnoreFile": true}
 }
